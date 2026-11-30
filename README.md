@@ -274,3 +274,11 @@ the disk, and you need to see, test or change that PRAM itself: for example to c
 that the PRAM keeps its contents (PRAM Test), to repair a PRAM that LOS rejects (Fix
 checksum, or Write good default values), or to add the ProFile entries right in the
 machine's PRAM (Assign all parallel ports).
+
+## Disclaimer
+
+I used AI in this project, to write most of the code and parts of this doc.
+
+## License
+
+Published under the GNU General Public License v3.0.
