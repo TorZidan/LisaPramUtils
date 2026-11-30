@@ -28,7 +28,7 @@ Disk image formats (--format):
          written by dc42_build_bootable_disk.py of stepleton/bootloader); for
          LisaEm, or for a real floppy written with a disk copy tool
 
-usage: ./build.py [-o OUTPUT] [--format image|dc42]
+usage: ./build.py [--format image|dc42]
                   [--blocks 9728] [--assembler .../assembler/assembler.py]
 """
 
@@ -245,8 +245,6 @@ def default_output_name(image_format: str, blocks: int) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build the bootable Lisa PRAM Utilities disk image.")
-    parser.add_argument("-o", "--output", type=Path, help="output file (default: build/PramUtils-ProFile-5MB.image, or for dc42"
-                             " build/PramUtils-Floppy-400k.dc42)")
     parser.add_argument("-f", "--format", choices=("image", "dc42"), default="image",
                         help="ProFile: raw .image in drive block order (default); or dc42: a 400K Sony floppy")
     parser.add_argument("-k", "--blocks", type=int, default=BLOCKS_5MB_PROFILE,
@@ -275,7 +273,7 @@ def main() -> None:
     else:
         image = make_floppy_dc42_image(program, FLOPPY_BOOTLOADER_FILE.read_bytes())
         what = "a 400K Sony floppy, Disk Copy 4.2"
-    output = args.output or BUILD_DIR / default_output_name(args.format, args.blocks)
+    output = BUILD_DIR / default_output_name(args.format, args.blocks)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(image)
     print(f"Wrote {output} ({len(image):,} bytes, {what})")

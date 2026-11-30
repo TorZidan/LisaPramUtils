@@ -216,7 +216,6 @@ Needs Python 3.9+ and the
 ./build.py                    # -> build/PramUtils-ProFile-5MB.image (5 MB ProFile, raw .image)
 ./build.py --format dc42      # -> build/PramUtils-Floppy-400k.dc42 (400K Sony floppy, Disk Copy 4.2)
 ./build.py -k 19456           # -> build/PramUtils-ProFile-10MB.image (10 MB ProFile)
-./build.py -o my.image        # any output file name
 ```
 
 The build writes to `build/`: `PRAMUTIL.OBJ` (the Workshop object file), `PRAMUTIL.LST`
