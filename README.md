@@ -5,7 +5,6 @@ It contains various machine settings
 (see below). Typically they can be edited and saved in the PRAM using the Preferences LOS desktop app.
 As long as the Lisa is plugged into a power outlet, the PRAM persists shutdowns and reboots.
 
-
 This tool is a stand-alone "PRAM tester and configuration tool" for the Apple Lisa. It boots from a
 ProFile hard disk image (ESProfile, IDEFile, Cameo/Aphid, X/ProFile, LisaEm) or from a
 400K floppy, shows the 64 bytes of the Lisa's parameter memory (PRAM),
@@ -57,46 +56,7 @@ and offers four choices:
 
 (The screenshot comes from the test emulator, see [Tests](#tests).)
 
-## PRAM layout
-
-The PRAM lives at the odd addresses `$FCC181`..`$FCC1FF` of the I/O
-board's shared memory (`INIT_READ_PM`/`INIT_WRITE_PM` in `source-STARASM2.TEXT`).
-
-The PRAM layout (`pmem` in `SOURCE-STARTUP.TEXT`):
-
-| PRAM offset | Field |
-|-------------|-------|
-| 0-1 | `Version` (4 for LOS 3.x; LOS 1.x/2.x use version 2; it uses no `DevConfig`) |
-| 2-3 | `TimeStamp` |
-| 4-8 | `BootVol` (high nibble of byte 4), contrast, beep volume, mouse, repeat-rate, ... settings |
-| 9 | `CDcount`: the number of device entries |
-| 10-59 | `DevConfig`: the packed device entries (this is what we are interested in), unused bytes are `0xFF` |
-| 60-61 | `MemLoss` |
-| 62-63 | `Checksum`: over the 32 big-endian words, `acc = rol16(acc + word)` must end up 0 (boot ROM routine at `$FE00BC`; verified on ~60 disk images) |
-
-## Related: PRAM.md and the `change-boot-id` command of LisaFileSystemTool
-
-[PRAM.md](https://github.com/TorZidan/LisaFileSystemTool/blob/main/PRAM.md), part of the
-[LisaFileSystemTool](https://github.com/TorZidan/LisaFileSystemTool) project, explains
-what the PRAM holds, what makes it valid or invalid, and why a LOS 3.x disk image often
-boots only from the position where it was set up: moved to another position (e.g. from
-the internal disk of a Lisa 2/10 to a ProFile on the parallel port of a Lisa 2/5, or to a
-port of a 2-port card), it fails with boot error 10738. It also describes that project's
-`change-boot-id` command, which fixes this on the disk image, from a modern computer: LOS
-3.x keeps a copy (a "snapshot") of the PRAM in the MDDF sector of its boot volume, and
-`change-boot-id` adds the device entries for the new boot position to that copy. LOS
-loads the copy into the PRAM when the PRAM of the machine is invalid.
-
-The two tools work on the two sides of the same problem. Use `change-boot-id` when the
-Lisa cannot boot LOS from the disk image yet, when you prepare an image for another Lisa
-or another boot position, or when the machine's PRAM is invalid anyway. Use Lisa
-PRAM Utilities when the machine has a valid PRAM, which has priority over the copy on
-the disk, and you need to see, test or change that PRAM itself: for example to check
-that the PRAM keeps its contents (PRAM Test), to repair a PRAM that LOS rejects (Fix
-checksum, or Write good default values), or to add the ProFile entries right in the
-machine's PRAM (Assign all parallel ports).
-
-## How to use
+## How to use it
 
 * In the **LisaEm** emulator: attach `PramUtils-ProFile-5MB.image` as a ProFile and boot from it; or insert
   the floppy `PramUtils-Floppy-400k.dc42` (made with `./build.py --format dc42`) and boot from
@@ -143,6 +103,23 @@ A failing test shows the number of wrong bytes, and the first one:
       64 byte(s) wrong, the first at offset $00: read $0F, expected $FF
 ```
 
+## PRAM layout
+
+The PRAM lives at the odd addresses `$FCC181`..`$FCC1FF` of the I/O
+board's shared memory (`INIT_READ_PM`/`INIT_WRITE_PM` in `source-STARASM2.TEXT`).
+
+The PRAM layout (`pmem` in `SOURCE-STARTUP.TEXT`):
+
+| PRAM offset | Field |
+|-------------|-------|
+| 0-1 | `Version` (4 for LOS 3.x; LOS 1.x/2.x use version 2; it uses no `DevConfig`) |
+| 2-3 | `TimeStamp` |
+| 4-8 | `BootVol` (high nibble of byte 4), contrast, beep volume, mouse, repeat-rate, ... settings |
+| 9 | `CDcount`: the number of device entries |
+| 10-59 | `DevConfig`: the packed device entries (this is what we are interested in), unused bytes are `0xFF` |
+| 60-61 | `MemLoss` |
+| 62-63 | `Checksum`: over the 32 big-endian words, `acc = rol16(acc + word)` must end up 0 (boot ROM routine at `$FE00BC`; verified on ~60 disk images) |
+
 ## How it boots
 
 The image is not an LOS volume; it holds just a bootloader and the program:
@@ -183,7 +160,7 @@ with `deinterleave5()` and `lib_raw_profile_image.c` maps it back with `interlea
 The 5:1 interleave that LisaFileSystemTool undoes is applied by LOS to its own sector
 numbers, before it asks the drive for a block.
 
-## The program
+## The source code
 
 `src/PRAMUTIL.TEXT` is written for the Lisa Workshop 68000 Assembler (the syntax of the
 LOS sources), and is assembled with the Python version of that assembler from
@@ -204,7 +181,10 @@ procedure with only PC-relative references, so it runs at any address.
   `lisa_io`; key ups, mouse moves and COPS reports are skipped.
 * Interrupts are off the whole time (`ORI #$0700,SR`), and the program has its own stack.
 
-## Build
+## How to build it
+
+The prebuilt disk images in [How to use it](#how-to-use-it) are everything you need.
+Still, if you want to get your hands dirty, here is how the sausage is made.
 
 Needs Python 3.9+ and the
 [LisaPascalCrossCompiler](https://github.com/TorZidan/LisaPascalCrossCompiler) checkout
@@ -216,6 +196,7 @@ Needs Python 3.9+ and the
 ./build.py                    # -> build/PramUtils-ProFile-5MB.image (5 MB ProFile, raw .image)
 ./build.py --format dc42      # -> build/PramUtils-Floppy-400k.dc42 (400K Sony floppy, Disk Copy 4.2)
 ./build.py -k 19456           # -> build/PramUtils-ProFile-10MB.image (10 MB ProFile)
+./build.py -o my.image        # any output file name
 ```
 
 The build writes to `build/`: `PRAMUTIL.OBJ` (the Workshop object file), `PRAMUTIL.LST`
@@ -271,3 +252,25 @@ Not yet tested on a real Lisa, or in LisaEm.
 | `third_party/bootloader/` | `Bootloader_sony_400k.bin`: the 400K Sony floppy bootloader of stepleton/bootloader (commit `b60eb41`; identical to the copy built into its `dc42_build_bootable_disk.py`), and its UNLICENSE |
 | `third_party/bootloader_hd/` | `bootloader_hd.bin`: the bootloader binary built into `build_bootable_disk_image.py` of stepleton/bootloader_hd (commit `456755a`, the 30 March 2020 release), and its LICENSE (Unlicense) |
 | `third_party/lisa_io/` | `font_Lisa_Console.x68` from stepleton/lisa_io (commit `3503901`), and its LICENSE (Unlicense) |
+
+## Related: PRAM.md and the `change-boot-id` command of LisaFileSystemTool
+
+[PRAM.md](https://github.com/TorZidan/LisaFileSystemTool/blob/main/PRAM.md), part of the
+[LisaFileSystemTool](https://github.com/TorZidan/LisaFileSystemTool) project, explains
+why a LOS 3.x disk image often
+boots only from the position where it was set up: if moved to another position (e.g. from
+the internal disk of a Lisa 2/10 to a ProFile on the parallel port of a Lisa 2/5, or to a
+port of a 2-port card), it fails with boot error 10738. It also describes that project's
+`change-boot-id` command, which fixes this on the disk image, from a modern computer: LOS
+3.x keeps a copy (a "snapshot") of the PRAM in the MDDF sector of its boot volume, and
+`change-boot-id` adds the device entries for the new boot position to that copy. LOS
+loads the copy into the PRAM when the PRAM of the machine is invalid.
+
+The two tools work on the two sides of the same problem. Use `change-boot-id` when the
+Lisa cannot boot LOS from the disk image yet, when you prepare an image for another Lisa
+or another boot position, or when the machine's PRAM is invalid anyway. Use Lisa
+PRAM Utilities when the machine has a valid PRAM, which has priority over the copy on
+the disk, and you need to see, test or change that PRAM itself: for example to check
+that the PRAM keeps its contents (PRAM Test), to repair a PRAM that LOS rejects (Fix
+checksum, or Write good default values), or to add the ProFile entries right in the
+machine's PRAM (Assign all parallel ports).
