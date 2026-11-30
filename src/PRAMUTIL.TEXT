@@ -1,0 +1,1759 @@
+; PRAMUTIL.TEXT -- Lisa PRAM tester and configuration tool
+; ==========================================================
+;
+; A stand-alone program for the Apple Lisa. It boots from a ProFile disk image
+; (ESProfile, X/ProFile, Cameo/Aphid, IDEFile, LisaEm ...) with Tom Stepleton's
+; "bootloader_hd" bootloader, or from a 400K Sony floppy with his floppy
+; bootloader ("stepleton/bootloader"); both load it at address $800 and jump
+; to it.
+;
+; It shows the 64 bytes of the parameter memory (PRAM, at the odd addresses
+; $FCC181..$FCC1FF) as a hex dump, the version word, the checksum word and
+; the result of the checksum test, and which system likely wrote the PRAM
+; last (from the version word: 2 = LOS 1.0, LOS 2.0 or MacWorks XL 3.0,
+; 4 = LOS 3.0 or 3.1; see PRAM.md of LisaFileSystemTool). It offers these
+; choices:
+;
+;   1. PRAM Test: save the PRAM in RAM, write and verify all $00, write and
+;      verify all $FF, then restore the PRAM from the saved copy and verify it.
+;   2. Fix checksum: write the right checksum word to PRAM bytes 62-63 (the
+;      menu says "not necessary" when the checksum is already right).
+;   3. LOS 3.x utils: a submenu (it says when LOS 3.x would reject the PRAM)
+;        1. Write good default values for LOS 3.x (DEFAULTPM of LOS, with a
+;           Profile at #11 in the device list)
+;        2. Decode LOS 3.x Preferences from PRAM
+;        3. Assign all parallel ports in LOS 3.x to ProFile: the PRAM version
+;           of "change-boot-id all-parallel" of LisaFileSystemTool
+;        4. Back to the main menu
+;   4. Shutdown: switch the Lisa off (COPS command $21, as PowerDown in LOS).
+;
+; The Lisa's power button also switches the Lisa off while the program waits
+; for a key (the COPS reports it as $80 $FB).
+;
+; Screen layout: 90 x 36 characters of the 8 x 9 "Lisa Console" font (from
+; Tom Stepleton's lisa_io, in FONT.TEXT). Text row 0 stays empty, and column
+; 0 of every row stays empty: the text starts at row 1, column 1. The main
+; screen has fixed rows (RDUMP ...); the LOS 3.x utils screens are cleared
+; and written from the top.
+;
+; Syntax: Lisa Workshop 68000 Assembler. Names have 8 significant characters;
+; local labels (@1, @2 ...) end at the next regular label. All code and data
+; references are PC-relative, so the program runs at any address. Variables
+; live in the VARS area, addressed through A5 (the 68000 cannot write to
+; PC-relative operands).
+;
+; Built by build.py: assembled with assembler/assembler.py of the
+; LisaPascalCrossCompiler, then the code bytes of the .OBJ file are written to
+; the disk image after the bootloader: from block 2 of the ProFile image, or
+; from sector 1 of the floppy image. tests/test_pramutil.py runs the program
+; in a small 68000 interpreter.
+
+
+; ---- Hardware and boot ROM addresses -------------------------------------
+
+PMADDR  .EQU    $FCC181         ; first PRAM byte (the next ones every 2 bytes)
+PMSIZE  .EQU    64              ; number of PRAM bytes
+KBVIA   .EQU    $FCDD81         ; keyboard VIA (COPS)
+KBIFR   .EQU    $1A             ; ... offset of its interrupt flag register
+KBORA   .EQU    $02             ; ... offset of its output register A
+KBORANH .EQU    $1E             ; ... offset of output register A, no handshake
+KBDDRA  .EQU    $06             ; ... offset of data direction register A
+KBCRDY  .EQU    6               ; ... port B bit: COPS ready for a command (0 = ready)
+COPSOFF .EQU    $21             ; COPS command: power off, timer off, clock on
+ROMEND  .EQU    $2A8            ; boot ROM: end of RAM (the screen is the last 32 KB)
+
+; ---- Screen --------------------------------------------------------------
+
+SCRCOLS .EQU    90              ; 720 pixels / 8
+SCRROWS .EQU    36              ; 364 pixel rows / 10
+ROWBYTE .EQU    900             ; bytes per text row: 10 pixel rows * 90
+GLYPHH  .EQU    9               ; pixel rows per glyph (plus 1 blank row above)
+
+; ---- Rows of the main screen ---------------------------------------------
+
+RFIRST  .EQU    1               ; first text row (row 0 stays empty)
+RDUMP   .EQU    5               ; first row of the PRAM hex dump
+RSTATUS .EQU    10              ; version, checksum word, checksum test
+RMENU   .EQU    14              ; first menu line
+RRESULT .EQU    23              ; first row of the results area
+
+; ---- Offsets in the VARS area (A5) ---------------------------------------
+
+SCRBASE .EQU    0               ; long: address of the screen
+CURCOL  .EQU    4               ; word: text cursor column
+CURROW  .EQU    6               ; word: text cursor row
+NFAIL   .EQU    8               ; word: number of failed test steps
+BADCNT  .EQU    10              ; word: VERIFYPM: number of bad bytes
+BADOFS  .EQU    12              ; word: VERIFYPM: offset of the first bad byte
+BADGOT  .EQU    14              ; byte: VERIFYPM: value read there
+BADEXP  .EQU    15              ; byte: VERIFYPM: value expected there
+PMVIEW  .EQU    16              ; 64 bytes: PRAM as shown on the main screen
+PMSAVE  .EQU    80              ; 64 bytes: the PRAM backup of PRAMTEST; the PRAM as read
+                                ; by FIXCKSUM, LOS3MENU, DEFAULTS, PREFS and ASSIGN
+PMFILL  .EQU    144             ; 64 bytes: test pattern
+NEWPM   .EQU    208             ; 64 bytes: the new PRAM made by DEFAULTS or ASSIGN
+NENT    .EQU    272             ; word: number of entries in TABLE
+NCHG    .EQU    274             ; word: number of changes made by ASSIGN
+TABLE   .EQU    276             ; MAXENT entries of 8 bytes, see DECODE
+VARSIZE .EQU    520
+
+MAXENT  .EQU    30              ; TABLE size (50 bytes hold at most 16 entries)
+PMVER   .EQU    4               ; the PRAM version of LOS 3.x (cd_pm_version)
+DRVCARD .EQU    34              ; driver id of the 2 Port Card
+DRVPROF .EQU    35              ; driver id of the Profile
+
+
+        .PROC   PRAMUTIL
+
+START   ORI.W   #$0700,SR       ; no interrupts: we poll the keyboard ourselves
+        LEA     STACKTOP,A7     ; our own stack
+        LEA     VARS,A5
+        MOVE.L  ROMEND,D0
+        SUB.L   #$8000,D0
+        MOVE.L  D0,SCRBASE(A5)
+
+MAINLP  BSR     DRAWMAIN
+@1      BSR     GETKEY
+        CMP.B   #$31,D0         ; '1'
+        BEQ.S   @2
+        CMP.B   #$32,D0         ; '2'
+        BEQ.S   @3
+        CMP.B   #$33,D0         ; '3'
+        BEQ.S   @6
+        CMP.B   #$34,D0         ; '4'
+        BEQ.S   @5
+        BRA.S   @1              ; ignore other keys
+@5      BRA     SHUTDOWN
+@6      BSR     LOS3MENU
+        BRA.S   MAINLP
+@2      BSR     PRAMTEST
+        BRA.S   @4
+@3      BSR     FIXCKSUM
+@4      LEA     SANYKEY,A0
+        BSR     PRINT
+        BSR     GETKEY
+        BRA.S   MAINLP
+
+
+; DRAWMAIN -- clear the screen, show the PRAM and the menu
+DRAWMAIN
+        MOVEM.L D0-D2/A0-A1,-(SP)
+        BSR     CLS
+        LEA     STITLE,A0
+        BSR     PRINT
+        LEA     PMVIEW(A5),A1
+        BSR     READPM
+
+        ; hex dump: 4 rows of 16 bytes
+        MOVEQ   #0,D2           ; offset of the first byte of the row
+@1      MOVEQ   #0,D0
+        MOVE.W  D2,D1
+        LSR.W   #4,D1
+        ADD.W   #RDUMP,D1
+        BSR     GOTOXY
+        LEA     SDUMPIND,A0
+        BSR     PRINT
+        MOVE.W  D2,D0
+        BSR     PRHEX2
+        LEA     SCOLON,A0
+        BSR     PRINT
+        MOVEQ   #15,D1
+@2      MOVE.B  0(A1,D2.W),D0
+        BSR     PRHEX2
+        MOVEQ   #$20,D0
+        BSR     PUTCH
+        ADDQ.W  #1,D2
+        DBRA    D1,@2
+        CMP.W   #PMSIZE,D2
+        BLO.S   @1
+
+        ; version, checksum word, checksum test
+        MOVEQ   #0,D0
+        MOVEQ   #RSTATUS,D1
+        BSR     GOTOXY
+        LEA     SVERSION,A0
+        BSR     PRINT
+        MOVE.W  (A1),D0
+        BSR     PRHEX4
+        LEA     SCKWORD,A0
+        BSR     PRINT
+        MOVE.W  62(A1),D0
+        BSR     PRHEX4
+        LEA     SCKTEST,A0
+        BSR     PRINT
+        BSR     PMCKSUM         ; D0 = 0 if the checksum is right
+        MOVE.W  D0,D2
+        LEA     SOK,A0
+        TST.W   D2
+        BEQ.S   @3
+        LEA     SBAD,A0
+@3      BSR     PRINT
+        MOVEQ   #10,D0          ; to the next line
+        BSR     PUTCH
+
+        ; which system likely wrote the PRAM, from the version word
+        LEA     SWRITE2,A0
+        CMP.W   #2,(A1)
+        BEQ.S   @6
+        LEA     SWRITE4,A0
+        CMP.W   #4,(A1)
+        BEQ.S   @6
+        LEA     SWRITEX,A0
+@6      BSR     PRINT
+
+        ; the menu
+        MOVEQ   #0,D0
+        MOVEQ   #RMENU,D1
+        BSR     GOTOXY
+        LEA     SMENU1,A0       ; "1. PRAM Test", "2. Fix checksum"
+        BSR     PRINT
+        TST.W   D2              ; checksum right?
+        BNE.S   @7
+        LEA     SMENU2,A0       ; " (not necessary, checksum is OK)"
+        BSR     PRINT
+@7      LEA     SMENU3,A0       ; "3. LOS 3.x utils", "4. Shutdown", the prompt
+        BSR     PRINT
+        MOVEM.L (SP)+,D0-D2/A0-A1
+        RTS
+
+
+; PRAMTEST -- choice 1: save, test with $00 and $FF, restore
+PRAMTEST
+        MOVEM.L D0-D2/A0-A1,-(SP)
+        BSR     CLRRES
+        CLR.W   NFAIL(A5)
+        LEA     STEST,A0
+        BSR     PRINT
+
+        ; 1. back up the PRAM
+        LEA     SSTEP1,A0
+        BSR     PRINT
+        LEA     PMSAVE(A5),A1
+        BSR     READPM
+        LEA     SDONE,A0
+        BSR     PRINT
+
+        ; 2. all $00
+        LEA     SSTEP2,A0
+        BSR     PRINT
+        MOVEQ   #$00,D0
+        BSR     FILLTEST
+
+        ; 3. all $FF
+        LEA     SSTEP3,A0
+        BSR     PRINT
+        MOVEQ   #-1,D0
+        BSR     FILLTEST
+
+        ; 4. restore the PRAM from the backup, and verify it
+        LEA     SSTEP4,A0
+        BSR     PRINT
+        LEA     PMSAVE(A5),A1
+        BSR     WRITEPM
+        BSR     VERIFYPM
+        BSR     REPORT
+        TST.W   BADCNT(A5)
+        BEQ.S   @1
+        LEA     SNORESTO,A0
+        BSR     PRINT
+
+@1      LEA     SPASSED,A0
+        TST.W   NFAIL(A5)
+        BEQ.S   @2
+        LEA     SFAILED,A0
+@2      BSR     PRINT
+        MOVEM.L (SP)+,D0-D2/A0-A1
+        RTS
+
+
+; FIXCKSUM -- choice 2: write the right checksum word to PRAM bytes 62-63
+FIXCKSUM
+        MOVEM.L D0-D3/A0-A1,-(SP)
+        BSR     CLRRES
+        LEA     SFIX,A0
+        BSR     PRINT
+        LEA     PMSAVE(A5),A1
+        BSR     READPM
+        BSR     PMCKSUM         ; already right?
+        TST.W   D0
+        BNE.S   @1
+        LEA     SFIXOK,A0       ; "The checksum word $"
+        BSR     PRINT
+        MOVE.W  62(A1),D0
+        BSR     PRHEX4
+        LEA     SFIXOK2,A0      ; " is already right: nothing to do."
+        BSR     PRINT
+        BRA.S   @4
+
+        ; the right checksum word: acc over the first 31 words, then the
+        ; last word w must give rol16(acc + w) = 0, so w = -acc
+@1      MOVEQ   #0,D3
+        MOVEQ   #30,D1
+        MOVE.L  A1,A0
+@2      ADD.W   (A0)+,D3
+        ROL.W   #1,D3
+        DBRA    D1,@2
+        NEG.W   D3
+        LEA     SFIXOLD,A0      ; "Old checksum word: $"
+        BSR     PRINT
+        MOVE.W  62(A1),D0
+        BSR     PRHEX4
+        LEA     SFIXNEW,A0      ; ", new checksum word: $"
+        BSR     PRINT
+        MOVE.W  D3,D0
+        BSR     PRHEX4
+        MOVEQ   #10,D0
+        BSR     PUTCH
+        MOVE.L  #PMADDR+124,A0  ; write only PRAM bytes 62 and 63
+        MOVE.W  D3,D0
+        LSR.W   #8,D0
+        MOVE.B  D0,(A0)         ; byte 62: high byte
+        MOVE.B  D3,2(A0)        ; byte 63: low byte
+        BSR     READPM          ; read the whole PRAM back
+        BSR     PMCKSUM
+        LEA     SFIXDONE,A0     ; "Written; the checksum test is now OK."
+        TST.W   D0
+        BEQ.S   @3
+        LEA     SFIXFAIL,A0
+@3      BSR     PRINT
+        CMP.W   #4,(A1)         ; LOS 3.x also needs version 4
+        BEQ.S   @4
+        LEA     SFIXVER,A0
+        BSR     PRINT
+@4      MOVEM.L (SP)+,D0-D3/A0-A1
+        RTS
+
+
+; ---- LOS 3.x Preferences and device list ---------------------------------
+;
+; PRAM bytes 4-8 (pmem in SOURCE-STARTUP.TEXT of LOS 3.x):
+;   4: BootVol (7-4), NormCont (3-0)     5: DimCont (7-4), BeepVol (3-0)
+;   6: MouseOn (7), ExtendMem (6), ScaleMouse (5), DoubleClick (3-0)
+;   7: FadeDelay (7-4), BeginRepeat (3-0)   8: SubRepeat (7-4)
+; then 9: CDcount, 10-59: DevConfig (the device entries), 60-61: MemLoss.
+;
+; A device entry (CRAK_PM/PACK_PM in LOS) is 3 to 10 bytes:
+;   byte 0: stored slot (7-4), stored chan (3-1), IDsize (0)
+;   byte 1: stored dev (7-3), number of extension words (2-1), high id bit (0)
+;   then 1 (IDsize 0) or 2 (IDsize 1) more id bytes, then the extension words.
+; The stored slot/chan/dev are the public numbers minus 1 (15/7/31: none).
+; A stored slot of 15 ends the list.
+;
+; DECODE puts each entry into TABLE as 8 bytes:
+;   +0 slot (public), +1 chan (0 = none), +2 dev (0 = none),
+;   +3 length in bytes, +4 driver id (word; $FFFF if it needs 17 bits),
+;   +6 offset of the entry in the PRAM image, or $FFFF for an entry that
+;      ASSIGN adds or changes (then it is packed as 3 bytes from +0..+5).
+
+; DECODE -- decode the device entries of the PRAM image at (A1) into the
+; table at (A2); D0 := number of entries, or -1 if the list is damaged
+DECODE  MOVEM.L D1-D5/A2,-(SP)
+        MOVEQ   #0,D0           ; entries
+        MOVEQ   #10,D1          ; offset of the next entry
+@1      CMP.W   #57,D1          ; as GetNxtConfig: no entry after offset 57
+        BHI     @9
+        MOVE.B  0(A1,D1.W),D2   ; byte 0
+        MOVE.B  D2,D3
+        LSR.B   #4,D3
+        CMP.B   #15,D3          ; the end of the list?
+        BEQ     @9
+        CMP.W   #MAXENT,D0
+        BHS     @8
+        ADDQ.B  #1,D3
+        MOVE.B  D3,(A2)         ; slot
+        MOVE.B  D2,D3
+        LSR.B   #1,D3
+        AND.B   #7,D3
+        ADDQ.B  #1,D3
+        CMP.B   #8,D3
+        BNE.S   @2
+        MOVEQ   #0,D3
+@2      MOVE.B  D3,1(A2)        ; chan
+        MOVE.B  1(A1,D1.W),D4   ; byte 1
+        MOVE.B  D4,D3
+        LSR.B   #3,D3
+        ADDQ.B  #1,D3
+        CMP.B   #32,D3
+        BNE.S   @3
+        MOVEQ   #0,D3
+@3      MOVE.B  D3,2(A2)        ; dev
+        MOVEQ   #3,D5           ; length: 2 + id bytes + 2 * extension words
+        BTST    #0,D2
+        BEQ.S   @4
+        ADDQ.W  #1,D5
+@4      MOVE.B  D4,D3
+        LSR.B   #1,D3
+        AND.W   #3,D3
+        ADD.W   D3,D3
+        ADD.W   D3,D5
+        MOVE.B  D5,3(A2)
+        MOVEQ   #0,D3           ; the driver id
+        BTST    #0,D2
+        BNE.S   @5
+        MOVE.B  2(A1,D1.W),D3   ; short id: high bit, 1 byte
+        BTST    #0,D4
+        BEQ.S   @6
+        BSET    #8,D3
+        BRA.S   @6
+@5      MOVE.B  2(A1,D1.W),D3   ; long id: high bit, 2 bytes
+        LSL.W   #8,D3
+        MOVE.B  3(A1,D1.W),D3
+        BTST    #0,D4
+        BEQ.S   @6
+        MOVE.W  #$FFFF,D3
+@6      MOVE.W  D3,4(A2)
+        MOVE.W  D1,6(A2)
+        ADD.W   D5,D1
+        CMP.W   #60,D1          ; must end by byte 59
+        BHI.S   @8
+        ADDQ.L  #8,A2
+        ADDQ.W  #1,D0
+        BRA     @1
+@8      MOVEQ   #-1,D0
+@9      MOVEM.L (SP)+,D1-D5/A2
+        RTS
+
+; NTHSTR -- A0 := the D0.W-th (from 0) of the zero-terminated strings at
+; (A0); Z is set if that string is empty
+NTHSTR  MOVE.W  D0,-(SP)
+@1      SUBQ.W  #1,D0
+        BMI.S   @3
+@2      TST.B   (A0)+
+        BNE.S   @2
+        BRA.S   @1
+@3      MOVE.W  (SP)+,D0
+        TST.B   (A0)
+        RTS
+
+; PRDRV -- print the name of the driver id D0.W
+PRDRV   MOVEM.L D0-D1/A0,-(SP)
+        MOVE.W  D0,D1
+        SUB.W   #32,D0          ; names for the ids 32..42
+        BLO.S   @1
+        CMP.W   #10,D0
+        BHI.S   @1
+        LEA     DRVNAMES,A0
+        BSR     NTHSTR
+        BEQ.S   @1
+        BSR     PRINT
+        BRA.S   @2
+@1      LEA     SDRVID,A0       ; "driver id "
+        BSR     PRINT
+        MOVE.W  D1,D0
+        BSR     PRDEC
+@2      MOVEM.L (SP)+,D0-D1/A0
+        RTS
+
+; PRPOS -- print the position of the table entry at (A2), e.g. #11 or #2#1
+PRPOS   MOVE.L  D0,-(SP)
+        MOVEQ   #$23,D0         ; '#'
+        BSR     PUTCH
+        MOVEQ   #0,D0
+        MOVE.B  (A2),D0
+        BSR     PRDEC
+        MOVE.B  1(A2),D0
+        BEQ.S   @1
+        MOVE.W  D0,-(SP)
+        MOVEQ   #$23,D0
+        BSR     PUTCH
+        MOVE.W  (SP)+,D0
+        BSR     PRDEC
+        MOVE.B  2(A2),D0
+        BEQ.S   @1
+        MOVE.W  D0,-(SP)
+        MOVEQ   #$23,D0
+        BSR     PUTCH
+        MOVE.W  (SP)+,D0
+        BSR     PRDEC
+@1      MOVE.L  (SP)+,D0
+        RTS
+
+; PRWHERE -- print what the position of the table entry at (A2) is
+PRWHERE MOVEM.L D0-D1/A0,-(SP)
+        MOVEQ   #0,D0
+        MOVE.B  (A2),D0         ; slot
+        MOVEQ   #0,D1
+        MOVE.B  1(A2),D1        ; chan
+        CMP.W   #10,D0
+        BNE.S   @2
+        LEA     SSERA,A0        ; slot 10: the serial ports A and B
+        CMP.W   #1,D1
+        BEQ.S   @1
+        LEA     SSERB,A0
+        CMP.W   #2,D1
+        BNE.S   @2
+@1      BSR     PRINT
+        BRA.S   @9
+@2      SUBQ.W  #1,D0
+        LEA     SLOTNAMS,A0
+        BSR     NTHSTR
+        BSR     PRINT
+        CMP.B   #3,(A2)         ; an expansion slot with a port number?
+        BHI.S   @9
+        TST.W   D1
+        BEQ.S   @9
+        LEA     SPORT,A0        ; ", port "
+        BSR     PRINT
+        MOVE.W  D1,D0
+        BSR     PRDEC
+@9      MOVEM.L (SP)+,D0-D1/A0
+        RTS
+
+; PRENT -- print one line for the table entry at (A2)
+PRENT   MOVE.L  D0,-(SP)
+        MOVE.W  #3,CURCOL(A5)
+        BSR     PRPOS
+        MOVE.W  #13,CURCOL(A5)
+        MOVE.W  4(A2),D0
+        BSR     PRDRV
+        MOVE.W  #31,CURCOL(A5)
+        BSR     PRWHERE
+        MOVEQ   #10,D0
+        BSR     PUTCH
+        MOVE.L  (SP)+,D0
+        RTS
+
+; PRNIB -- print bits 7-4 (D1 = 4) or 3-0 (D1 = 0) of the PRAM byte D0.W
+; of (A1), in decimal; D0 := that value
+PRNIB   MOVE.B  0(A1,D0.W),D0
+        LSR.B   D1,D0
+        AND.W   #15,D0
+        BRA     PRDEC
+
+; LOS3MENU -- choice 3: the "LOS 3.x utils" submenu; returns on choice 4
+LOS3MENU
+        MOVEM.L D0-D1/A0-A1,-(SP)
+@1      BSR     CLS
+        LEA     SL3TITLE,A0
+        BSR     PRINT
+        LEA     PMSAVE(A5),A1   ; would LOS 3.x take this PRAM?
+        BSR     READPM
+        BSR     PMCKSUM
+        MOVE.W  D0,D1           ; D1 = 0: right checksum
+        BNE.S   @6
+        CMP.W   #PMVER,(A1)
+        BEQ.S   @7
+@6      LEA     SL3BAD1,A0      ; "The PRAM is invalid for LOS 3.x: the checksum is "
+        BSR     PRINT
+        LEA     SOK,A0
+        TST.W   D1
+        BEQ.S   @8
+        LEA     SBAD,A0
+@8      BSR     PRINT
+        LEA     SL3BAD2,A0      ; " and the version is $"
+        BSR     PRINT
+        MOVE.W  (A1),D0
+        BSR     PRHEX4
+        LEA     SL3BAD3,A0      ; the rest of the note
+        BSR     PRINT
+@7      LEA     SL3MENU,A0
+        BSR     PRINT
+@2      BSR     GETKEY
+        CMP.B   #$31,D0         ; '1'
+        BEQ.S   @3
+        CMP.B   #$32,D0         ; '2'
+        BEQ.S   @4
+        CMP.B   #$33,D0         ; '3'
+        BEQ.S   @10
+        CMP.B   #$34,D0         ; '4'
+        BEQ.S   @9
+        BRA.S   @2              ; ignore other keys
+@3      BSR     DEFAULTS
+        BRA.S   @5
+@4      BSR     PREFS
+        BRA.S   @5
+@10     BSR     ASSIGN
+@5      LEA     SANYKEY2,A0     ; back to this menu
+        BSR     PRINT
+        BSR     GETKEY
+        BRA.S   @1
+@9      MOVEM.L (SP)+,D0-D1/A0-A1
+        RTS
+
+
+; DEFAULTS -- LOS 3.x utils, choice 1: write good default values for LOS 3.x:
+; the values of DEFAULTPM in LOS 3.x (SOURCE-STARTUP.TEXT), but starting up
+; from #11 and with a Profile at #11 in the device list (DEFAULTPM leaves the
+; list empty, and then a ProFile on the built-in parallel port does not boot:
+; error 10738). The time stamp is the old one plus 1, so LOS 3.x copies the
+; new PRAM to its boot disk. Asks before it writes all 64 bytes.
+DEFAULTS
+        MOVEM.L D0-D1/A0-A3,-(SP)
+        BSR     CLS
+        LEA     SDFTITLE,A0
+        BSR     PRINT
+        LEA     PMSAVE(A5),A1   ; the old time stamp
+        BSR     READPM
+        LEA     DEFPM,A0        ; the new PRAM: the defaults ...
+        LEA     NEWPM(A5),A3
+        MOVEQ   #63,D1
+@1      MOVE.B  (A0)+,(A3)+
+        DBRA    D1,@1
+        LEA     NEWPM(A5),A3
+        MOVE.W  2(A1),D0        ; ... with a new time stamp ...
+        ADDQ.W  #1,D0
+        MOVE.W  D0,2(A3)
+        MOVEQ   #0,D0           ; ... and the checksum
+        MOVEQ   #30,D1
+        MOVE.L  A3,A0
+@2      ADD.W   (A0)+,D0
+        ROL.W   #1,D0
+        DBRA    D1,@2
+        NEG.W   D0
+        MOVE.W  D0,62(A3)
+        LEA     SDFASK,A0       ; write it?
+        BSR     PRINT
+        BSR     GETKEY
+        CMP.B   #$79,D0         ; 'y'
+        BEQ.S   @3
+        LEA     SASCANC,A0
+        BRA.S   @9
+@3      MOVE.L  A3,A1           ; write all 64 bytes, then read them back
+        BSR     WRITEPM
+        BSR     VERIFYPM
+        LEA     SDFDONE,A0
+        TST.W   BADCNT(A5)
+        BEQ.S   @9
+        LEA     SASFAIL,A0
+@9      BSR     PRINT
+        MOVEM.L (SP)+,D0-D1/A0-A3
+        RTS
+
+
+; PREFS -- LOS 3.x utils, choice 2: decode the LOS 3.x Preferences (PRAM
+; bytes 4-8), MemLoss, the time stamp and the device list. A PRAM with another
+; version than 4 is decoded too, with a warning. Writes nothing.
+PREFS   MOVEM.L D0-D2/A0-A2,-(SP)
+        BSR     CLS
+        LEA     SPRTITLE,A0
+        BSR     PRINT
+        LEA     PMSAVE(A5),A1
+        BSR     READPM
+        CMP.W   #PMVER,(A1)
+        BEQ.S   @11
+        LEA     SPRWARN,A0      ; not a LOS 3.x PRAM: decode it anyway
+        BSR     PRINT
+@11
+
+        LEA     SPBOOT,A0       ; startup from
+        BSR     PRINT
+        MOVEQ   #4,D0
+        MOVEQ   #4,D1
+        BSR     PRNIB
+        MOVE.W  D0,D2
+        LEA     SEQUALS,A0
+        BSR     PRINT
+        MOVE.W  D2,D0
+        LEA     BOOTNAMS,A0
+        CMP.W   #10,D0
+        BHI.S   @1
+        BSR     NTHSTR
+        BNE.S   @2
+@1      LEA     SUNKNOWN,A0
+@2      BSR     PRINT
+
+        LEA     SPMEM,A0        ; memory test
+        BSR     PRINT
+        LEA     SSHORT,A0
+        BTST    #6,6(A1)
+        BEQ.S   @3
+        LEA     SEXTEND,A0
+@3      BSR     PRINT
+
+        LEA     SPCONT,A0       ; contrast
+        BSR     PRINT
+        MOVEQ   #4,D0
+        MOVEQ   #0,D1
+        BSR     PRNIB
+        LEA     SRANGE15,A0
+        BSR     PRINT
+        LEA     SPDIM,A0        ; dimmed contrast
+        BSR     PRINT
+        MOVEQ   #5,D0
+        MOVEQ   #4,D1
+        BSR     PRNIB
+        LEA     SRANGE15,A0
+        BSR     PRINT
+
+        LEA     SPFADE,A0       ; screen dims after
+        BSR     PRINT
+        MOVEQ   #0,D0
+        MOVE.B  7(A1),D0
+        LSR.B   #4,D0
+        MOVE.W  D0,D2
+        SUBQ.W  #1,D0           ; codes 1..6; LOS takes any other as 2
+        CMP.W   #5,D0
+        BLS.S   @4
+        MOVEQ   #1,D0
+@4      LEA     FADENAMS,A0
+        BSR     NTHSTR
+        BSR     PRINT
+        LEA     SCODE,A0        ; " (code "
+        BSR     PRINT
+        MOVE.W  D2,D0
+        BSR     PRDEC
+        MOVEQ   #$29,D0         ; ')'
+        BSR     PUTCH
+
+        LEA     SPBEEP,A0       ; beep volume
+        BSR     PRINT
+        MOVEQ   #5,D0
+        MOVEQ   #0,D1
+        BSR     PRNIB
+        LEA     SRANGE7,A0
+        BSR     PRINT
+
+        LEA     SPMOUSE,A0      ; mouse
+        BSR     PRINT
+        LEA     SCONN,A0
+        BTST    #7,6(A1)
+        BNE.S   @5
+        LEA     SNOTCONN,A0
+@5      BSR     PRINT
+        LEA     SSCALE,A0
+        BSR     PRINT
+        LEA     SON,A0
+        BTST    #5,6(A1)
+        BNE.S   @6
+        LEA     SOFFWORD,A0
+@6      BSR     PRINT
+
+        LEA     SPDBL,A0        ; double click
+        BSR     PRINT
+        MOVEQ   #6,D0
+        MOVEQ   #0,D1
+        BSR     PRNIB
+        LEA     SRANGE25,A0
+        BSR     PRINT
+
+        LEA     SPREP,A0        ; key repeat
+        BSR     PRINT
+        MOVEQ   #0,D0
+        MOVE.B  7(A1),D0
+        AND.W   #15,D0
+        MULU    #100,D0
+        BSR     PRDEC
+        LEA     SPREP2,A0
+        BSR     PRINT
+        MOVEQ   #0,D0
+        MOVE.B  8(A1),D0
+        LSR.B   #4,D0
+        MULU    #100,D0
+        BSR     PRDEC
+        LEA     SMS,A0
+        BSR     PRINT
+
+        LEA     SPLOSS,A0       ; MemLoss
+        BSR     PRINT
+        MOVE.W  60(A1),D0
+        BSR     PRHEX4
+        LEA     SPSTAMP,A0      ; time stamp
+        BSR     PRINT
+        MOVE.W  2(A1),D0
+        BSR     PRHEX4
+
+        LEA     SPDEVS,A0       ; the device list
+        BSR     PRINT
+        MOVEQ   #0,D0
+        MOVE.B  9(A1),D0
+        BSR     PRDEC
+        LEA     SPDEVS2,A0
+        BSR     PRINT
+        LEA     TABLE(A5),A2
+        BSR     DECODE
+        TST.W   D0
+        BMI.S   @8
+        BNE.S   @7
+        LEA     SNODEVS,A0
+        BSR     PRINT
+        BRA.S   @9
+@7      MOVE.W  D0,D1
+        SUBQ.W  #1,D1
+@10     BSR     PRENT
+        ADDQ.L  #8,A2
+        DBRA    D1,@10
+        BRA.S   @9
+@8      LEA     SDAMAGED,A0
+        BSR     PRINT
+@9      MOVEM.L (SP)+,D0-D2/A0-A2
+        RTS
+
+; REQ -- for ASSIGN: make sure the table has driver D3.W at slot D1.W,
+; chan D2.W (dev none): add the entry, or change its driver; but if it is a
+; slot (D2 = 0) with another card, leave it and return D0.W = 1 (skip the
+; slot's ports); otherwise D0.W := 0. Prints each change.
+REQ     MOVEM.L D1-D4/A0/A2,-(SP)
+        LEA     TABLE(A5),A2
+        MOVE.W  NENT(A5),D4
+        BRA.S   @2
+@1      CMP.B   (A2),D1
+        BNE.S   @3
+        CMP.B   1(A2),D2
+        BNE.S   @3
+        TST.B   2(A2)
+        BEQ.S   @5              ; found it
+@3      ADDQ.L  #8,A2
+@2      DBRA    D4,@1
+        CMP.W   #MAXENT,NENT(A5)    ; not there: add it
+        BHS.S   @8
+        MOVE.B  D1,(A2)
+        MOVE.B  D2,1(A2)
+        CLR.B   2(A2)
+        MOVE.B  #3,3(A2)
+        MOVE.W  D3,4(A2)
+        MOVE.W  #$FFFF,6(A2)
+        ADDQ.W  #1,NENT(A5)
+        ADDQ.W  #1,NCHG(A5)
+        LEA     SADD,A0         ; "  add      "
+        BSR     PRINT
+        BSR     PRPOS
+        LEA     SCOLON2,A0
+        BSR     PRINT
+        MOVE.W  D3,D0
+        BSR     PRDRV
+        BRA.S   @7
+@5      CMP.W   4(A2),D3
+        BEQ.S   @8              ; already right
+        TST.W   D2
+        BNE.S   @6              ; a port
+        CMP.W   #3,D1
+        BHI.S   @6              ; #11 (no card there): a port, too
+        LEA     SSKIP,A0        ; an expansion slot with another card: skip it
+        BSR     PRINT
+        MOVE.W  D1,D0
+        BSR     PRDEC
+        LEA     SSKIP2,A0
+        BSR     PRINT
+        MOVE.W  4(A2),D0
+        BSR     PRDRV
+        LEA     SSKIP3,A0
+        BSR     PRINT
+        MOVEQ   #1,D0
+        BRA.S   @9
+@6      LEA     SREPL,A0        ; a port with another device: replace it
+        BSR     PRINT
+        BSR     PRPOS
+        LEA     SCOLON2,A0
+        BSR     PRINT
+        MOVE.W  4(A2),D0
+        BSR     PRDRV
+        LEA     SARROW,A0
+        BSR     PRINT
+        MOVE.W  D3,D0
+        BSR     PRDRV
+        MOVE.W  D3,4(A2)
+        MOVE.B  #3,3(A2)
+        MOVE.W  #$FFFF,6(A2)
+        ADDQ.W  #1,NCHG(A5)
+@7      MOVEQ   #10,D0
+        BSR     PUTCH
+@8      MOVEQ   #0,D0
+@9      MOVEM.L (SP)+,D1-D4/A0/A2
+        RTS
+
+; ASSIGN -- LOS 3.x utils, choice 3: give every parallel port the Profile
+; driver in the LOS 3.x device list: #11 (the built-in port), and for the
+; expansion slots 1-3 the 2 Port Card at #N and the Profile at #N#1 and #N#2.
+; A port with another device (e.g. a printer) gets the Profile driver; a slot
+; with another card is skipped. Other entries are kept. Needs version 4 and a
+; right checksum. Asks before it writes PRAM bytes 2-3 (the time stamp plus 1,
+; so LOS 3.x copies the PRAM to its boot disk) and 9-63 (CDcount, the device
+; list, MemLoss, checksum); bytes 4-8 are never written.
+ASSIGN  MOVEM.L D0-D5/A0-A3,-(SP)
+        BSR     CLS
+        LEA     SASTITLE,A0
+        BSR     PRINT
+        LEA     PMSAVE(A5),A1
+        BSR     READPM
+        LEA     SASVER,A0       ; not a LOS 3.x PRAM: leave it alone
+        CMP.W   #PMVER,(A1)
+        BNE     @90
+        BSR     PMCKSUM
+        TST.W   D0
+        BEQ.S   @1
+        LEA     SASCKBAD,A0     ; wrong checksum: fix it first
+        BRA     @90
+@1      LEA     TABLE(A5),A2
+        BSR     DECODE
+        TST.W   D0
+        BPL.S   @2
+        LEA     SDAMAGED,A0
+        BRA     @90
+@2      MOVE.W  D0,NENT(A5)
+        CLR.W   NCHG(A5)
+        MOVEQ   #11,D1          ; #11: Profile
+        MOVEQ   #0,D2
+        MOVEQ   #DRVPROF,D3
+        BSR     REQ
+        MOVEQ   #1,D4           ; slots 1-3
+@3      MOVE.W  D4,D1
+        MOVEQ   #0,D2
+        MOVEQ   #DRVCARD,D3     ; #N: 2 Port Card
+        BSR     REQ
+        TST.W   D0
+        BNE.S   @4              ; another card: skip the slot
+        MOVEQ   #1,D2
+        MOVEQ   #DRVPROF,D3     ; #N#1: Profile
+        BSR     REQ
+        MOVEQ   #2,D2           ; #N#2: Profile
+        BSR     REQ
+@4      ADDQ.W  #1,D4
+        CMP.W   #3,D4
+        BLS.S   @3
+        TST.W   NCHG(A5)
+        BNE.S   @5
+        LEA     SASNONE,A0
+        BRA     @90
+
+@5      LEA     TABLE(A5),A2    ; the new list must fit in bytes 10-59
+        MOVE.W  NENT(A5),D1
+        SUBQ.W  #1,D1
+        MOVEQ   #0,D5
+@6      MOVEQ   #0,D0
+        MOVE.B  3(A2),D0
+        ADD.W   D0,D5
+        ADDQ.L  #8,A2
+        DBRA    D1,@6
+        CMP.W   #50,D5
+        BLS.S   @7
+        LEA     SASFULL,A0
+        BRA     @90
+
+@7      LEA     PMSAVE(A5),A0   ; the new PRAM: a copy of the old one ...
+        LEA     NEWPM(A5),A3
+        MOVEQ   #63,D1
+@8      MOVE.B  (A0)+,(A3)+
+        DBRA    D1,@8
+        LEA     NEWPM(A5),A3
+        MOVE.B  NENT+1(A5),9(A3)    ; ... with the new CDcount ...
+        LEA     10(A3),A0
+        MOVEQ   #49,D1
+@9      MOVE.B  #$FF,(A0)+      ; ... and the new device list
+        DBRA    D1,@9
+        LEA     10(A3),A0
+        LEA     TABLE(A5),A2
+        MOVE.W  NENT(A5),D1
+        SUBQ.W  #1,D1
+@10     MOVE.W  6(A2),D0
+        CMP.W   #$FFFF,D0
+        BEQ.S   @12
+        LEA     PMSAVE(A5),A1   ; an old entry: copy its bytes
+        ADD.W   D0,A1
+        MOVEQ   #0,D2
+        MOVE.B  3(A2),D2
+        SUBQ.W  #1,D2
+@11     MOVE.B  (A1)+,(A0)+
+        DBRA    D2,@11
+        BRA.S   @14
+@12     MOVE.B  (A2),D0         ; a new entry: pack it in 3 bytes
+        SUBQ.B  #1,D0
+        LSL.B   #4,D0
+        MOVE.B  1(A2),D2
+        BNE.S   @13
+        MOVEQ   #8,D2           ; chan none: stored 7
+@13     SUBQ.B  #1,D2
+        LSL.B   #1,D2
+        OR.B    D2,D0
+        MOVE.B  D0,(A0)+        ; slot, chan, short id
+        MOVE.B  #$F8,(A0)+      ; dev none, no extension words, id bit 8 = 0
+        MOVE.B  5(A2),(A0)+     ; the driver id
+@14     ADDQ.L  #8,A2
+        DBRA    D1,@10
+        ADDQ.W  #1,2(A3)        ; a new time stamp: LOS then updates its disk copy
+        MOVEQ   #0,D0           ; the new checksum word
+        MOVEQ   #30,D1
+        MOVE.L  A3,A0
+@15     ADD.W   (A0)+,D0
+        ROL.W   #1,D0
+        DBRA    D1,@15
+        NEG.W   D0
+        MOVE.W  D0,62(A3)
+
+        LEA     SASASK,A0       ; write it?
+        BSR     PRINT
+        BSR     GETKEY
+        CMP.B   #$79,D0         ; 'y'
+        BEQ.S   @16
+        LEA     SASCANC,A0
+        BRA.S   @90
+@16     MOVE.L  #PMADDR,A0      ; write PRAM bytes 2-3 and 9-63
+        MOVE.B  2(A3),4(A0)
+        MOVE.B  3(A3),6(A0)
+        LEA     9(A3),A1
+        LEA     18(A0),A0
+        MOVEQ   #54,D1
+@17     MOVE.B  (A1)+,(A0)
+        ADDQ.L  #2,A0
+        DBRA    D1,@17
+        LEA     NEWPM(A5),A1    ; read it back
+        BSR     VERIFYPM
+        LEA     SASDONE,A0
+        TST.W   BADCNT(A5)
+        BEQ.S   @90
+        LEA     SASFAIL,A0
+@90     BSR     PRINT
+        MOVEM.L (SP)+,D0-D5/A0-A3
+        RTS
+
+
+; SHUTDOWN -- choice 4, and the power button: switch the Lisa off
+SHUTDOWN
+        BSR     CLRRES
+        LEA     SOFF,A0
+        BSR     PRINT
+        BRA     POWEROFF
+
+
+; FILLTEST -- write the byte D0 to all PRAM bytes, read back, report
+FILLTEST
+        MOVEM.L D1/A1,-(SP)
+        LEA     PMFILL(A5),A1
+        MOVEQ   #PMSIZE-1,D1
+@1      MOVE.B  D0,(A1)+
+        DBRA    D1,@1
+        LEA     PMFILL(A5),A1
+        BSR     WRITEPM
+        BSR     VERIFYPM
+        BSR     REPORT
+        MOVEM.L (SP)+,D1/A1
+        RTS
+
+
+; REPORT -- print the result of the last VERIFYPM, count a failure
+REPORT  MOVEM.L D0/A0,-(SP)
+        TST.W   BADCNT(A5)
+        BNE.S   @1
+        LEA     SOK,A0
+        BSR     PRINT
+        BRA.S   @2
+@1      ADDQ.W  #1,NFAIL(A5)
+        LEA     SFAIL1,A0       ; "FAILED", new line, indentation
+        BSR     PRINT
+        MOVE.W  BADCNT(A5),D0
+        BSR     PRDEC
+        LEA     SFAIL2,A0       ; " byte(s) wrong, the first at offset $"
+        BSR     PRINT
+        MOVE.W  BADOFS(A5),D0
+        BSR     PRHEX2
+        LEA     SFAIL3,A0       ; ": read $"
+        BSR     PRINT
+        MOVE.B  BADGOT(A5),D0
+        BSR     PRHEX2
+        LEA     SFAIL4,A0       ; ", expected $"
+        BSR     PRINT
+        MOVE.B  BADEXP(A5),D0
+        BSR     PRHEX2
+@2      MOVEQ   #10,D0
+        BSR     PUTCH
+        MOVEM.L (SP)+,D0/A0
+        RTS
+
+
+; ---- PRAM access ---------------------------------------------------------
+
+; READPM -- copy the 64 PRAM bytes to (A1)
+READPM  MOVEM.L D0/A0-A1,-(SP)
+        MOVE.L  #PMADDR,A0
+        MOVEQ   #PMSIZE-1,D0
+@1      MOVE.B  (A0),(A1)+
+        ADDQ.L  #2,A0
+        DBRA    D0,@1
+        MOVEM.L (SP)+,D0/A0-A1
+        RTS
+
+; WRITEPM -- write the 64 bytes at (A1) to the PRAM
+WRITEPM MOVEM.L D0/A0-A1,-(SP)
+        MOVE.L  #PMADDR,A0
+        MOVEQ   #PMSIZE-1,D0
+@1      MOVE.B  (A1)+,(A0)
+        ADDQ.L  #2,A0
+        DBRA    D0,@1
+        MOVEM.L (SP)+,D0/A0-A1
+        RTS
+
+; VERIFYPM -- compare the PRAM with the 64 bytes at (A1): sets BADCNT (0 = all
+; equal) and, for the first difference, BADOFS, BADGOT and BADEXP
+VERIFYPM
+        MOVEM.L D0-D2/A0-A1,-(SP)
+        CLR.W   BADCNT(A5)
+        MOVE.L  #PMADDR,A0
+        MOVEQ   #0,D1           ; offset
+@1      MOVE.B  (A0),D0
+        MOVE.B  (A1)+,D2
+        CMP.B   D2,D0
+        BEQ.S   @2
+        TST.W   BADCNT(A5)
+        BNE.S   @3
+        MOVE.W  D1,BADOFS(A5)
+        MOVE.B  D0,BADGOT(A5)
+        MOVE.B  D2,BADEXP(A5)
+@3      ADDQ.W  #1,BADCNT(A5)
+@2      ADDQ.L  #2,A0
+        ADDQ.W  #1,D1
+        CMP.W   #PMSIZE,D1
+        BLO.S   @1
+        MOVEM.L (SP)+,D0-D2/A0-A1
+        RTS
+
+; PMCKSUM -- D0.W := checksum test of the 64 PRAM bytes at (A1): for each of
+; the 32 big-endian words, acc := rol16(acc + word); the PRAM checksum is
+; right if acc ends up 0 (boot ROM routine at $FE00BC, VERIFY_CKSUM in LOS)
+PMCKSUM MOVEM.L D1/A1,-(SP)
+        MOVEQ   #0,D0
+        MOVEQ   #31,D1
+@1      ADD.W   (A1)+,D0
+        ROL.W   #1,D0
+        DBRA    D1,@1
+        MOVEM.L (SP)+,D1/A1
+        RTS
+
+
+; ---- Keyboard and COPS --------------------------------------------------
+
+; COPSCMD -- send the command byte D0 to the COPS (as COPSCMD in LOS
+; LIBHW-DRIVERS): put it on port A, wait until CRDY goes "not ready" and then
+; "ready", then drive port A for a moment
+COPSCMD MOVEM.L D1/A0,-(SP)
+        MOVE.L  #KBVIA,A0
+@1      MOVE.B  D0,KBORANH(A0)  ; the command byte to port A
+        BTST    #KBCRDY,(A0)
+        BEQ.S   @1              ; wait until "not ready"
+        MOVE.W  #1000,D1
+@2      BTST    #KBCRDY,(A0)
+        BEQ.S   @3              ; "ready": the COPS reads port A now
+        DBRA    D1,@2
+        BRA.S   @1              ; missed it: try again
+@3      MOVE.B  #$FF,KBDDRA(A0) ; port A: output
+        MOVEQ   #10,D1
+@4      SUBQ.W  #1,D1           ; give the COPS time to read it
+        BGT.S   @4
+        MOVE.B  #$00,KBDDRA(A0) ; port A: input
+        MOVEM.L (SP)+,D1/A0
+        RTS
+
+; POWEROFF -- switch the Lisa off (as PowerDown in LOS libhw-MACHINE); does
+; not return: if the power is still on after a while, it tries again
+POWEROFF
+        MOVEQ   #COPSOFF,D0
+        BSR     COPSCMD
+        MOVE.L  #$10000,D1
+@1      SUBQ.L  #1,D1           ; coast until the power is really off
+        BGE.S   @1
+        BRA.S   POWEROFF
+
+
+; GETCOPS -- wait for the next byte from the keyboard COPS, return it in D0
+GETCOPS MOVE.L  A1,-(SP)
+        MOVE.L  #KBVIA,A1
+@1      BTST    #1,KBIFR(A1)    ; CA1: a COPS byte is waiting
+        BEQ.S   @1
+        MOVE.B  KBORA(A1),D0
+        MOVE.L  (SP)+,A1
+        RTS
+
+; GETKEY -- wait for a key press, return its character in D0 (US layout,
+; no shift). Skips key releases, modifier keys, mouse and COPS reports.
+GETKEY  MOVEM.L D1/A0,-(SP)
+@1      BSR     GETCOPS
+        TST.B   D0
+        BNE.S   @2
+        BSR     GETCOPS         ; $00: mouse moved, dx and dy follow
+        BSR     GETCOPS
+        BRA.S   @1
+@2      CMP.B   #$80,D0
+        BNE.S   @4
+        BSR     GETCOPS         ; $80: a COPS report follows
+        CMP.B   #$FB,D0         ; the power button?
+        BEQ     SHUTDOWN
+        CMP.B   #$E0,D0
+        BLO.S   @1              ; keyboard id, unplugged ... : ignore
+        CMP.B   #$EF,D0
+        BHI.S   @1
+        MOVEQ   #4,D1           ; $Ex: clock data, 5 more bytes
+@3      BSR     GETCOPS
+        DBRA    D1,@3
+        BRA.S   @1
+@4      TST.B   D0
+        BPL.S   @1              ; bit 7 clear: a key release
+        AND.W   #$7F,D0
+        SUB.W   #$20,D0
+        BLO.S   @1              ; not a key code
+        LEA     KEYMAP,A0
+        MOVE.B  0(A0,D0.W),D0
+        BEQ.S   @1              ; modifier or unmapped key
+        MOVEM.L (SP)+,D1/A0
+        RTS
+
+
+; ---- Screen output -------------------------------------------------------
+
+; CLS -- clear the screen, cursor to row RFIRST (1), column 0
+CLS     MOVEM.L D0/A0,-(SP)
+        MOVE.L  SCRBASE(A5),A0
+        MOVE.W  #16379,D0       ; 364 * 90 bytes = 16380 words
+@1      CLR.W   (A0)+
+        DBRA    D0,@1
+        CLR.W   CURCOL(A5)
+        MOVE.W  #RFIRST,CURROW(A5)
+        MOVEM.L (SP)+,D0/A0
+        RTS
+
+; CLRRES -- clear the results area (rows RRESULT..), cursor to its start
+CLRRES  MOVEM.L D0-D1/A0,-(SP)
+        MOVE.L  SCRBASE(A5),A0
+        ADD.L   #ROWBYTE*RRESULT,A0
+        MOVE.W  #SCRROWS-RRESULT*ROWBYTE/2-1,D0  ; left to right: ((36-23)*900/2)-1
+@1      CLR.W   (A0)+
+        DBRA    D0,@1
+        MOVEQ   #0,D0
+        MOVEQ   #RRESULT,D1
+        BSR.S   GOTOXY
+        MOVEM.L (SP)+,D0-D1/A0
+        RTS
+
+; GOTOXY -- text cursor to column D0, row D1
+GOTOXY  MOVE.W  D0,CURCOL(A5)
+        MOVE.W  D1,CURROW(A5)
+        RTS
+
+; PRINT -- print the zero-terminated string at (A0)
+PRINT   MOVEM.L D0/A0,-(SP)
+@1      MOVE.B  (A0)+,D0
+        BEQ.S   @2
+        BSR.S   PUTCH
+        BRA.S   @1
+@2      MOVEM.L (SP)+,D0/A0
+        RTS
+
+; PUTCH -- print the character D0 at the cursor and advance the cursor;
+; $0A starts a new line. Characters outside $20..$7E print as '?'.
+; Column 0 stays empty: a character for column 0 goes to column 1.
+PUTCH   MOVEM.L D0-D2/A0-A1,-(SP)
+        AND.W   #$FF,D0
+        CMP.W   #10,D0
+        BEQ.S   @3
+        CMP.W   #$20,D0
+        BLO.S   @1
+        CMP.W   #$7E,D0
+        BLS.S   @2
+@1      MOVEQ   #$3F,D0         ; '?'
+@2      TST.W   CURCOL(A5)
+        BNE.S   @6
+        MOVE.W  #1,CURCOL(A5)   ; the left margin
+@6      SUB.W   #$20,D0
+        MULU    #GLYPHH,D0
+        LEA     FONT,A0
+        ADD.W   D0,A0           ; A0 = the glyph
+        MOVE.W  CURROW(A5),D1
+        MULU    #ROWBYTE,D1
+        ADD.W   CURCOL(A5),D1
+        MOVE.L  SCRBASE(A5),A1
+        ADD.L   D1,A1           ; A1 = the top pixel row of the character cell
+        CLR.B   (A1)            ; the blank pixel row above the glyph
+        MOVEQ   #GLYPHH-1,D2
+@4      ADD.W   #SCRCOLS,A1
+        MOVE.B  (A0)+,(A1)
+        DBRA    D2,@4
+        ADDQ.W  #1,CURCOL(A5)
+        CMP.W   #SCRCOLS,CURCOL(A5)
+        BLO.S   @5
+@3      CLR.W   CURCOL(A5)      ; new line
+        ADDQ.W  #1,CURROW(A5)
+        CMP.W   #SCRROWS,CURROW(A5)
+        BLO.S   @5
+        MOVE.W  #RFIRST,CURROW(A5)  ; past the bottom: wrap to the top
+@5      MOVEM.L (SP)+,D0-D2/A0-A1
+        RTS
+
+; PRHEX2 -- print D0.B as 2 hex digits
+PRHEX2  MOVEM.L D0-D1,-(SP)
+        MOVE.B  D0,D1
+        LSR.B   #4,D0
+        BSR.S   PRNIBBLE
+        MOVE.B  D1,D0
+        BSR.S   PRNIBBLE
+        MOVEM.L (SP)+,D0-D1
+        RTS
+
+; PRNIBBLE -- print the low 4 bits of D0 as a hex digit
+PRNIBBLE
+        MOVE.L  A0,-(SP)
+        AND.W   #$F,D0
+        LEA     HEXDIGIT,A0
+        MOVE.B  0(A0,D0.W),D0
+        BSR     PUTCH
+        MOVE.L  (SP)+,A0
+        RTS
+
+; PRHEX4 -- print D0.W as 4 hex digits
+PRHEX4  MOVE.W  D0,-(SP)
+        LSR.W   #8,D0
+        BSR.S   PRHEX2
+        MOVE.W  (SP)+,D0
+        BSR.S   PRHEX2
+        RTS
+
+; PRDEC -- print D0.W (0..65535) in decimal, without leading zeros
+PRDEC   MOVEM.L D0-D1,-(SP)
+        AND.L   #$FFFF,D0
+        MOVEQ   #0,D1           ; D1 <> 0 once a digit was printed
+        DIVU    #10000,D0
+        BSR.S   PRDIGIT
+        CLR.W   D0
+        SWAP    D0
+        DIVU    #1000,D0
+        BSR.S   PRDIGIT
+        CLR.W   D0
+        SWAP    D0
+        DIVU    #100,D0
+        BSR.S   PRDIGIT
+        CLR.W   D0
+        SWAP    D0
+        DIVU    #10,D0
+        BSR.S   PRDIGIT
+        SWAP    D0
+        MOVEQ   #1,D1           ; always print the last digit
+        BSR.S   PRDIGIT
+        MOVEM.L (SP)+,D0-D1
+        RTS
+
+; PRDIGIT -- print the digit D0.W, unless it is a leading 0 (D1 = 0)
+PRDIGIT MOVE.W  D0,-(SP)
+        TST.W   D0
+        BNE.S   @1
+        TST.W   D1
+        BEQ.S   @2
+@1      MOVEQ   #1,D1
+        ADD.W   #$30,D0
+        BSR     PUTCH
+@2      MOVE.W  (SP)+,D0
+        RTS
+
+
+; ---- Strings -------------------------------------------------------------
+
+STITLE  .ASCII  'Lisa PRAM Utilities, version 1.0'
+        .BYTE   10
+        .ASCII  'Source code and documentation: https://github.com/TorZidan/LisaPramUtils'
+        .BYTE   10
+        .ASCII  '========================================================================'
+        .BYTE   10
+        .ASCII  'Parameter memory (PRAM), 64 bytes at the odd addresses $FCC181..$FCC1FF:'
+        .BYTE   0
+SDUMPIND .ASCII '  '
+        .BYTE   0
+SCOLON  .ASCII  ':  '
+        .BYTE   0
+SVERSION .ASCII 'Version: $'
+        .BYTE   0
+SCKWORD .ASCII  '    Checksum word: $'
+        .BYTE   0
+SCKTEST .ASCII  '    Checksum test: '
+        .BYTE   0
+SOK     .ASCII  'OK'
+        .BYTE   0
+SBAD    .ASCII  'BAD'
+        .BYTE   0
+SWRITE2 .ASCII  'Version 2 means that the PRAM was likely last written by LOS 1.0, LOS 2.0 or'
+        .BYTE   10
+        .ASCII  'MacWorks XL 3.0.'
+        .BYTE   0
+SWRITE4 .ASCII  'Version 4 means that the PRAM was likely last written by LOS 3.0 or LOS 3.1.'
+        .BYTE   0
+SWRITEX .ASCII  'This version is not known: the PRAM was not written by LOS 1.0-3.1 or MacWorks XL 3.0,'
+        .BYTE   10
+        .ASCII  'or it lost its contents.'
+        .BYTE   0
+SMENU1  .ASCII  '1. PRAM Test'
+        .BYTE   10
+        .ASCII  '2. Fix checksum'
+        .BYTE   0
+SMENU2  .ASCII  ' (not necessary, checksum is OK)'
+        .BYTE   0
+SMENU3  .BYTE   10
+        .ASCII  '3. LOS 3.x utils'
+        .BYTE   10
+        .ASCII  '4. Shutdown'
+        .BYTE   10,10
+        .ASCII  'Type 1, 2, 3 or 4.'
+        .BYTE   0
+SL3TITLE .ASCII 'LOS 3.x utils'
+        .BYTE   10
+        .ASCII  '-------------'
+        .BYTE   10,10,0
+SL3BAD1 .ASCII  'The PRAM is invalid for LOS 3.x: the checksum is '
+        .BYTE   0
+SL3BAD2 .ASCII  ' and the version is $'
+        .BYTE   0
+SL3BAD3 .ASCII  '.'
+        .BYTE   10
+        .ASCII  '(LOS 3.x needs a right checksum and version 4.) Use option 1 below to write'
+        .BYTE   10
+        .ASCII  'good default values for LOS 3.x.'
+        .BYTE   10,10,0
+SL3MENU .ASCII  '1. Write good default values for LOS 3.x'
+        .BYTE   10
+        .ASCII  '2. Decode LOS 3.x Preferences from PRAM'
+        .BYTE   10
+        .ASCII  '3. Assign all parallel ports in LOS 3.x to ProFile'
+        .BYTE   10
+        .ASCII  '4. Back to the main menu'
+        .BYTE   10,10
+        .ASCII  'Type 1, 2, 3 or 4.'
+        .BYTE   10,0
+SDFTITLE .ASCII 'Write good default values for LOS 3.x'
+        .BYTE   10
+        .ASCII  '-------------------------------------'
+        .BYTE   10
+        .ASCII  '  These are the default values of LOS 3.x (DEFAULTPM), and a ProFile on the'
+        .BYTE   10
+        .ASCII  '  built-in parallel port:'
+        .BYTE   10,10
+        .ASCII  '    Startup from:        #11 built-in parallel port'
+        .BYTE   10
+        .ASCII  '    Memory test:         short'
+        .BYTE   10
+        .ASCII  '    Contrast:            6           Dimmed contrast:  4'
+        .BYTE   10
+        .ASCII  '    Screen dims after:   2 minutes   Beep volume:      3'
+        .BYTE   10
+        .ASCII  '    Mouse:               connected, scaling off'
+        .BYTE   10
+        .ASCII  '    Double-click delay:  4'
+        .BYTE   10
+        .ASCII  '    Key repeat:          starts after 400 ms, then every 100 ms'
+        .BYTE   10
+        .ASCII  '    Device list:         #11 Profile'
+        .BYTE   10,10
+        .ASCII  '  A ProFile on a 2-port parallel card needs option 3 afterwards. Change the'
+        .BYTE   10
+        .ASCII  '  other values later with LOS Preferences. All 64 PRAM bytes are rewritten.'
+        .BYTE   10,0
+SDFASK  .BYTE   10
+        .ASCII  '  Write these values to the PRAM? Type Y to write them, any other key to'
+        .BYTE   10
+        .ASCII  '  cancel.'
+        .BYTE   10,0
+SDFDONE .ASCII  '  Written and verified. LOS 3.x uses these values at the next boot, and then'
+        .BYTE   10
+        .ASCII  '  copies them to its boot disk (the time stamp has changed).'
+        .BYTE   10,0
+
+; DEFPM -- the default LOS 3.x PRAM (DEFAULTPM in SOURCE-STARTUP.TEXT: the
+; constants DfltNormCont 6, DfltDimCont 4, DfltBeepVol 3, DfltFadeDelay 2,
+; DfltDoubleClick 4, DfltMouseOn true, DfltScaling false, DfltExtenMem false,
+; DfltInitRepeat 4, DfltSubRepeat 1), with BootVol 2 (#11) and the device
+; entry "Profile at #11"; DEFAULTS fills in the time stamp and the checksum
+DEFPM   .BYTE   $00,$04         ; 0-1: version 4
+        .BYTE   $00,$00         ; 2-3: time stamp
+        .BYTE   $26             ; 4: BootVol 2, NormCont 6
+        .BYTE   $43             ; 5: DimCont 4, BeepVol 3
+        .BYTE   $84             ; 6: MouseOn, no ExtendMem, no ScaleMouse, DoubleClick 4
+        .BYTE   $24             ; 7: FadeDelay 2, BeginRepeat 4
+        .BYTE   $10             ; 8: SubRepeat 1
+        .BYTE   1               ; 9: CDcount
+        .BYTE   $AE,$F8,DRVPROF ; 10-12: #11: Profile
+        .BYTE   $FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF  ; 13-28
+        .BYTE   $FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF  ; 29-44
+        .BYTE   $FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF,$FF      ; 45-59
+        .BYTE   $00,$00         ; 60-61: MemLoss
+        .BYTE   $00,$00         ; 62-63: checksum
+SPRWARN .ASCII  '  WARNING: the PRAM version is not 4: this is not a LOS 3.x PRAM, so these'
+        .BYTE   10
+        .ASCII  '  values may mean nothing.'
+        .BYTE   10,0
+SASVER  .ASCII  '  The PRAM version is not 4, so this is not a LOS 3.x PRAM: nothing changed.'
+        .BYTE   10
+        .ASCII  '  (LOS 3.x ignores such a PRAM and loads its own from its boot disk.)'
+        .BYTE   10,0
+SANYKEY2 .BYTE  10
+        .ASCII  'Press any key to return to the LOS 3.x utils menu.'
+        .BYTE   0
+STEST   .ASCII  'PRAM Test'
+        .BYTE   10
+        .ASCII  '---------'
+        .BYTE   10,0
+SSTEP1  .ASCII  '  Saving the 64 PRAM bytes in RAM ................. '
+        .BYTE   0
+SSTEP2  .ASCII  '  Writing $00 to all PRAM bytes and reading back .. '
+        .BYTE   0
+SSTEP3  .ASCII  '  Writing $FF to all PRAM bytes and reading back .. '
+        .BYTE   0
+SSTEP4  .ASCII  '  Restoring the saved PRAM bytes and reading back . '
+        .BYTE   0
+SDONE   .ASCII  'done'
+        .BYTE   10,0
+SFAIL1  .ASCII  'FAILED'
+        .BYTE   10
+        .ASCII  '      '
+        .BYTE   0
+SFAIL2  .ASCII  ' byte(s) wrong, the first at offset $'
+        .BYTE   0
+SFAIL3  .ASCII  ': read $'
+        .BYTE   0
+SFAIL4  .ASCII  ', expected $'
+        .BYTE   0
+SNORESTO .ASCII '  WARNING: the PRAM could not be restored to its old contents!'
+        .BYTE   10,0
+SPASSED .ASCII  '  Result: PASSED. The PRAM contents are unchanged.'
+        .BYTE   10,0
+SFAILED .ASCII  '  Result: FAILED.'
+        .BYTE   10,0
+SFIX    .ASCII  'Fix checksum'
+        .BYTE   10
+        .ASCII  '------------'
+        .BYTE   10,0
+SFIXOK  .ASCII  '  The checksum word $'
+        .BYTE   0
+SFIXOK2 .ASCII  ' is already right: nothing to do.'
+        .BYTE   10,0
+SFIXOLD .ASCII  '  Old checksum word: $'
+        .BYTE   0
+SFIXNEW .ASCII  ', new checksum word: $'
+        .BYTE   0
+SFIXDONE .ASCII '  Written to PRAM bytes 62-63; the checksum test is now OK.'
+        .BYTE   10,0
+SFIXFAIL .ASCII '  FAILED: written, but the checksum test still fails (run the PRAM Test).'
+        .BYTE   10,0
+SFIXVER .ASCII  '  Note: the version is not 4, so LOS 3.x still treats the PRAM as invalid.'
+        .BYTE   10,0
+SOFF    .ASCII  'Switching the Lisa off ...'
+        .BYTE   0
+SANYKEY .BYTE   10
+        .ASCII  'Press any key to return to the menu.'
+        .BYTE   0
+SPRTITLE .ASCII 'LOS 3.x Preferences in the PRAM'
+        .BYTE   10
+        .ASCII  '-------------------------------'
+        .BYTE   10,0
+SPBOOT  .ASCII  '  Startup from:        '
+        .BYTE   0
+SEQUALS .ASCII  ' = '
+        .BYTE   0
+SUNKNOWN .ASCII 'unknown'
+        .BYTE   0
+SPMEM   .BYTE   10
+        .ASCII  '  Memory test:         '
+        .BYTE   0
+SSHORT  .ASCII  'short'
+        .BYTE   0
+SEXTEND .ASCII  'extended'
+        .BYTE   0
+SPCONT  .BYTE   10
+        .ASCII  '  Contrast:            '
+        .BYTE   0
+SPDIM   .BYTE   10
+        .ASCII  '  Dimmed contrast:     '
+        .BYTE   0
+SRANGE15 .ASCII ' (0..15)'
+        .BYTE   0
+SPFADE  .BYTE   10
+        .ASCII  '  Screen dims after:   '
+        .BYTE   0
+SCODE   .ASCII  ' (code '
+        .BYTE   0
+SPBEEP  .BYTE   10
+        .ASCII  '  Beep volume:         '
+        .BYTE   0
+SRANGE7 .ASCII  ' (0..7)'
+        .BYTE   0
+SPMOUSE .BYTE   10
+        .ASCII  '  Mouse:               '
+        .BYTE   0
+SCONN   .ASCII  'connected'
+        .BYTE   0
+SNOTCONN .ASCII 'not connected'
+        .BYTE   0
+SSCALE  .ASCII  ', scaling '
+        .BYTE   0
+SON     .ASCII  'on'
+        .BYTE   0
+SOFFWORD .ASCII 'off'
+        .BYTE   0
+SPDBL   .BYTE   10
+        .ASCII  '  Double-click delay:  '
+        .BYTE   0
+SRANGE25 .ASCII ' (2..5)'
+        .BYTE   0
+SPREP   .BYTE   10
+        .ASCII  '  Key repeat:          starts after '
+        .BYTE   0
+SPREP2  .ASCII  ' ms, then every '
+        .BYTE   0
+SMS     .ASCII  ' ms'
+        .BYTE   0
+SPLOSS  .BYTE   10
+        .ASCII  '  MemLoss:             $'
+        .BYTE   0
+SPSTAMP .BYTE   10
+        .ASCII  '  Time stamp:          $'
+        .BYTE   0
+SPDEVS  .BYTE   10,10
+        .ASCII  'Device list ('
+        .BYTE   0
+SPDEVS2 .ASCII  ' entries):'
+        .BYTE   10,0
+SNODEVS .ASCII  '  (none)'
+        .BYTE   10,0
+SDAMAGED .ASCII '  The device list in the PRAM is damaged (an entry runs past byte 59).'
+        .BYTE   10,0
+SDRVID  .ASCII  'driver id '
+        .BYTE   0
+SSERA   .ASCII  'serial port A'
+        .BYTE   0
+SSERB   .ASCII  'serial port B'
+        .BYTE   0
+SPORT   .ASCII  ', port '
+        .BYTE   0
+SASTITLE .ASCII 'Assign all parallel ports in LOS 3.x to ProFile'
+        .BYTE   10
+        .ASCII  '-----------------------------------------------'
+        .BYTE   10,0
+SASCKBAD .ASCII '  The PRAM checksum is wrong: fix it first (choice 2). Nothing changed.'
+        .BYTE   10,0
+SASNONE .ASCII  '  Nothing to do: every parallel port already has the Profile driver.'
+        .BYTE   10,0
+SASFULL .ASCII  '  The new device list does not fit in its 50 PRAM bytes. Nothing changed.'
+        .BYTE   10,0
+SASASK  .BYTE   10
+        .ASCII  '  Write the new device list to the PRAM? Type Y to write it, any other'
+        .BYTE   10
+        .ASCII  '  key to cancel.'
+        .BYTE   10,0
+SASCANC .ASCII  '  Cancelled. Nothing changed.'
+        .BYTE   10,0
+SASDONE .ASCII  '  Written and verified. LOS 3.x uses the new device list at the next boot,'
+        .BYTE   10
+        .ASCII  '  and then copies it to its boot disk (the time stamp has changed).'
+        .BYTE   10
+        .ASCII  '  Choice 2 shows the new list.'
+        .BYTE   10,0
+SASFAIL .ASCII  '  FAILED: the PRAM does not read back as written (run the PRAM Test).'
+        .BYTE   10,0
+SADD    .ASCII  '  add      '
+        .BYTE   0
+SREPL   .ASCII  '  replace  '
+        .BYTE   0
+SCOLON2 .ASCII  ': '
+        .BYTE   0
+SARROW  .ASCII  ' -> '
+        .BYTE   0
+SSKIP   .ASCII  '  skip     expansion slot '
+        .BYTE   0
+SSKIP2  .ASCII  ': it has the '
+        .BYTE   0
+SSKIP3  .ASCII  ' driver, not a 2 Port Card'
+        .BYTE   10,0
+
+; DRVNAMES -- the names of the driver ids 32..42 (SYSTEM.CDD of LOS 3.1);
+; an empty name: no name known
+DRVNAMES .ASCII 'Serial Cable'
+        .BYTE   0
+        .ASCII  'Parallel Cable'
+        .BYTE   0
+        .ASCII  '2 Port Card'
+        .BYTE   0
+        .ASCII  'Profile'
+        .BYTE   0
+        .ASCII  'Sony'
+        .BYTE   0
+        .ASCII  'Priam Card'
+        .BYTE   0
+        .ASCII  'Priam Disk'
+        .BYTE   0
+        .ASCII  'Archive Tape'
+        .BYTE   0
+        .ASCII  'Console'
+        .BYTE   0,0
+        .ASCII  'Modem A'
+        .BYTE   0
+
+; SLOTNAMS -- the names of the slots 1..15
+SLOTNAMS .ASCII 'expansion slot 1'
+        .BYTE   0
+        .ASCII  'expansion slot 2'
+        .BYTE   0
+        .ASCII  'expansion slot 3'
+        .BYTE   0
+        .ASCII  'slot 4'
+        .BYTE   0
+        .ASCII  'slot 5'
+        .BYTE   0
+        .ASCII  'slot 6'
+        .BYTE   0
+        .ASCII  'slot 7'
+        .BYTE   0
+        .ASCII  'slot 8'
+        .BYTE   0
+        .ASCII  'slot 9'
+        .BYTE   0
+        .ASCII  'serial ports'
+        .BYTE   0
+        .ASCII  'built-in parallel port'
+        .BYTE   0
+        .ASCII  'internal disk (Lisa 2/10)'
+        .BYTE   0
+        .ASCII  'Sony floppy'
+        .BYTE   0
+        .ASCII  'Twiggy floppy'
+        .BYTE   0
+        .ASCII  'console'
+        .BYTE   0
+
+; BOOTNAMS -- BootVol codes 0..10, as Preferences sets them
+; (BootFrom_DefaultMenu in APPW/PREFMAIN); empty: not used
+BOOTNAMS .ASCII '#12 internal disk (Lisa 2/10)'
+        .BYTE   0
+        .ASCII  '#13 Sony floppy'
+        .BYTE   0
+        .ASCII  '#11 built-in parallel port'
+        .BYTE   0
+        .ASCII  '#1#1 expansion slot 1, port 1'
+        .BYTE   0
+        .ASCII  '#1#2 expansion slot 1, port 2'
+        .BYTE   0,0
+        .ASCII  '#2#1 expansion slot 2, port 1'
+        .BYTE   0
+        .ASCII  '#2#2 expansion slot 2, port 2'
+        .BYTE   0,0
+        .ASCII  '#3#1 expansion slot 3, port 1'
+        .BYTE   0
+        .ASCII  '#3#2 expansion slot 3, port 2'
+        .BYTE   0
+
+; FADENAMS -- FadeDelay codes 1..6 (FADECONERT in LOS)
+FADENAMS .ASCII '1 minute'
+        .BYTE   0
+        .ASCII  '2 minutes'
+        .BYTE   0
+        .ASCII  '5 minutes'
+        .BYTE   0
+        .ASCII  '10 minutes'
+        .BYTE   0
+        .ASCII  '15 minutes'
+        .BYTE   0
+        .ASCII  '30 minutes'
+        .BYTE   0
+
+HEXDIGIT .ASCII '0123456789ABCDEF'
+
+; KEYMAP -- character of each key code $20..$7F (US layout, no modifier keys),
+; from lisa_io/lisa_console_kbmouse.x68 by Tom Stepleton (public domain).
+; 0 = modifier or unmapped key; $08 Backspace, $09 Tab, $0D Return, $1B Clear.
+KEYMAP  .BYTE   $1B,$2D,$2B,$2A,$37,$38,$39,$2F,$34,$35,$36,$2C,$2E,$32,$33,$0D  ; $2x keypad
+        .BYTE   $00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00,$00  ; $3x
+        .BYTE   $2D,$3D,$5C,$3C,$70,$08,$0D,$00,$0A,$30,$00,$00,$2F,$31,$00,$00  ; $4x
+        .BYTE   $39,$30,$75,$69,$6A,$6B,$5B,$5D,$6D,$6C,$3B,$27,$20,$2C,$2E,$6F  ; $5x
+        .BYTE   $65,$36,$37,$38,$35,$72,$74,$79,$60,$66,$67,$68,$76,$63,$62,$6E  ; $6x
+        .BYTE   $61,$32,$33,$34,$31,$71,$73,$77,$09,$7A,$78,$64,$00,$00,$00,$00  ; $7x
+        .ALIGN  2
+
+        .INCLUDE FONT.TEXT
+
+; ---- Variables and stack (not initialised: zero bytes in the image) -------
+
+        .ALIGN  2
+VARS    .BLOCK  VARSIZE,0
+        .BLOCK  1024,0
+STACKTOP
+        .END
