@@ -52,6 +52,12 @@ and offers four choices:
    After choice 1, 2 or 3, a key returns to this submenu.
 4. **Shutdown**: switches the Lisa off.
 
+
+![The PRAM Test, on a real Lisa](docs/pram_test_on_real_lisa.jpg)
+
+(The PRAM Test, on a real Lisa)
+
+
 ![The PRAM Test, run in the test emulator](docs/pram_test.png)
 
 (The screenshot comes from the test emulator, see [Tests](#tests).)
