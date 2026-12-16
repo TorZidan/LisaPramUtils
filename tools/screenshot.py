@@ -49,10 +49,11 @@ PRAMS = {
 SCREENSHOTS = [
     ("main_screen.png", "sample", []),                        # the main menu
     ("pram_test.png", "sample", ["1"]),                       # 1. PRAM Test
-    ("los3_utils_menu.png", "los2", ["3"]),                   # 3. LOS 3.x utils, with the invalid-PRAM note
-    ("los3_defaults.png", "los2", ["3", "1", "y"]),           # LOS 3.x utils, 1. Write good default values
-    ("los3_preferences.png", "los31", ["3", "2"]),            # LOS 3.x utils, 2. Decode LOS 3.x Preferences
-    ("assign_parallel_ports.png", "los31", ["3", "3", "y"]),  # LOS 3.x utils, 3. Assign all parallel ports
+    ("ram_test.png", "sample", ["2"]),                        # 2. Full 1 KB static RAM test
+    ("los3_utils_menu.png", "los2", ["4"]),                   # 4. LOS 3.x utils, with the invalid-PRAM note
+    ("los3_defaults.png", "los2", ["4", "1", "y"]),           # LOS 3.x utils, 1. Write good default values
+    ("los3_preferences.png", "los31", ["4", "2"]),            # LOS 3.x utils, 2. Decode LOS 3.x Preferences
+    ("assign_parallel_ports.png", "los31", ["4", "3", "y"]),  # LOS 3.x utils, 3. Assign all parallel ports
 ]
 
 

@@ -14,18 +14,23 @@
 ; 4 = LOS 3.0 or 3.1; see PRAM.md of LisaFileSystemTool). It offers these
 ; choices:
 ;
-;   1. PRAM Test: save the PRAM in RAM, write and verify all $00, write and
-;      verify all $FF, then restore the PRAM from the saved copy and verify it.
-;   2. Fix checksum: write the right checksum word to PRAM bytes 62-63 (the
+;   1. PRAM Test: save the PRAM in RAM, write and verify all $00, all $FF, a
+;      different value in each byte, and the inverse of those values, then
+;      restore the PRAM from the saved copy and verify it. After a failure it
+;      names the RAM chip (the one for bits 0-3 or 4-7) and the bad bits.
+;   2. Full 1 KB static RAM test: the same test for all of the static RAM that
+;      the 68000 shares with the floppy disk controller (the PRAM is a part of
+;      it), while the controller waits in its ROM.
+;   3. Fix checksum: write the right checksum word to PRAM bytes 62-63 (the
 ;      menu says "not necessary" when the checksum is already right).
-;   3. LOS 3.x utils: a submenu (it says when LOS 3.x would reject the PRAM)
+;   4. LOS 3.x utils: a submenu (it says when LOS 3.x would reject the PRAM)
 ;        1. Write good default values for LOS 3.x (DEFAULTPM of LOS, with a
 ;           Profile at #11 in the device list)
 ;        2. Decode LOS 3.x Preferences from PRAM
 ;        3. Assign all parallel ports in LOS 3.x to ProFile: the PRAM version
 ;           of "change-boot-id all-parallel" of LisaFileSystemTool
 ;        4. Back to the main menu
-;   4. Shutdown: switch the Lisa off (COPS command $21, as PowerDown in LOS).
+;   5. Shutdown: switch the Lisa off (COPS command $21, as PowerDown in LOS).
 ;
 ; The Lisa's power button also switches the Lisa off while the program waits
 ; for a key (the COPS reports it as $80 $FB).
@@ -53,6 +58,14 @@
 
 PMADDR  .EQU    $FCC181         ; first PRAM byte (the next ones every 2 bytes)
 PMSIZE  .EQU    64              ; number of PRAM bytes
+SRADDR  .EQU    $FCC001         ; first byte of the static RAM shared with the floppy
+                                ; disk controller (the next ones every 2 bytes)
+SRSIZE  .EQU    1024            ; its size in bytes; the PRAM is at offsets $C0-$FF
+FDROMID .EQU    $30             ; ... 2 * offset of the controller's ROM version
+FDSLEEP .EQU    $88             ; controller command: wait in ROM
+FDWAKE1 .EQU    $69             ; ... until byte 0 holds this value,
+FDWAKE2 .EQU    $96             ; ... and then this one: cold start
+FDTIME  .EQU    $120000         ; how long to wait for the controller: about 10 seconds
 KBVIA   .EQU    $FCDD81         ; keyboard VIA (COPS)
 KBIFR   .EQU    $1A             ; ... offset of its interrupt flag register
 KBORA   .EQU    $02             ; ... offset of its output register A
@@ -90,12 +103,26 @@ BADEXP  .EQU    15              ; byte: VERIFYPM: value expected there
 PMVIEW  .EQU    16              ; 64 bytes: PRAM as shown on the main screen
 PMSAVE  .EQU    80              ; 64 bytes: the PRAM backup of PRAMTEST; the PRAM as read
                                 ; by FIXCKSUM, LOS3MENU, DEFAULTS, PREFS and ASSIGN
-PMFILL  .EQU    144             ; 64 bytes: test pattern
+MEMADR  .EQU    144             ; long: the memory that READPM, WRITEPM, VERIFYPM and the
+                                ; tests use: PMADDR, or SRADDR during RAMTEST
+MEMSIZ  .EQU    148             ; word: its size in bytes: PMSIZE or SRSIZE
+ADRBITS .EQU    150             ; 2 words: TSTSTEPS: address bits without effect, for
+                                ; the RAM chip of bits 0-3 and the one of bits 4-7
+BADBITS .EQU    154             ; byte: VERIFYPM: the wrong bits, of all bytes together
+DATBITS .EQU    155             ; byte: TSTSTEPS: bits wrong in the $00 and $FF steps
+PATBITS .EQU    156             ; byte: TSTSTEPS: bits wrong in the other steps
+ROMID   .EQU    157             ; byte: RAMTEST: the controller's ROM version
 NEWPM   .EQU    208             ; 64 bytes: the new PRAM made by DEFAULTS or ASSIGN
 NENT    .EQU    272             ; word: number of entries in TABLE
 NCHG    .EQU    274             ; word: number of changes made by ASSIGN
 TABLE   .EQU    276             ; MAXENT entries of 8 bytes, see DECODE
 VARSIZE .EQU    520
+
+; Buffers in the free RAM behind the program (offsets from STACKTOP)
+
+BUFFILL .EQU    0               ; 1 KB: test pattern
+BUFREAD .EQU    1024            ; 1 KB: PATTEST: the memory as read back
+BUFSAVE .EQU    2048            ; 1 KB: RAMTEST: the backup of the static RAM
 
 MAXENT  .EQU    30              ; TABLE size (50 bytes hold at most 16 entries)
 PMVER   .EQU    4               ; the PRAM version of LOS 3.x (cd_pm_version)
@@ -111,19 +138,25 @@ START   ORI.W   #$0700,SR       ; no interrupts: we poll the keyboard ourselves
         MOVE.L  ROMEND,D0
         SUB.L   #$8000,D0
         MOVE.L  D0,SCRBASE(A5)
+        MOVE.L  #PMADDR,MEMADR(A5)
+        MOVE.W  #PMSIZE,MEMSIZ(A5)
 
 MAINLP  BSR     DRAWMAIN
 @1      BSR     GETKEY
         CMP.B   #$31,D0         ; '1'
         BEQ.S   @2
         CMP.B   #$32,D0         ; '2'
-        BEQ.S   @3
+        BEQ.S   @7
         CMP.B   #$33,D0         ; '3'
-        BEQ.S   @6
+        BEQ.S   @3
         CMP.B   #$34,D0         ; '4'
+        BEQ.S   @6
+        CMP.B   #$35,D0         ; '5'
         BEQ.S   @5
         BRA.S   @1              ; ignore other keys
 @5      BRA     SHUTDOWN
+@7      BSR     RAMTEST
+        BRA.S   @4
 @6      BSR     LOS3MENU
         BRA.S   MAINLP
 @2      BSR     PRAMTEST
@@ -205,68 +238,176 @@ DRAWMAIN
         MOVEQ   #0,D0
         MOVEQ   #RMENU,D1
         BSR     GOTOXY
-        LEA     SMENU1,A0       ; "1. PRAM Test", "2. Fix checksum"
+        LEA     SMENU1,A0       ; "1. PRAM Test" ... "3. Fix checksum"
         BSR     PRINT
         TST.W   D2              ; checksum right?
         BNE.S   @7
         LEA     SMENU2,A0       ; " (not necessary, checksum is OK)"
         BSR     PRINT
-@7      LEA     SMENU3,A0       ; "3. LOS 3.x utils", "4. Shutdown", the prompt
+@7      LEA     SMENU3,A0       ; "4. LOS 3.x utils", "5. Shutdown", the prompt
         BSR     PRINT
         MOVEM.L (SP)+,D0-D2/A0-A1
         RTS
 
 
-; PRAMTEST -- choice 1: save, test with $00 and $FF, restore
+; PRAMTEST -- choice 1: save, test with $00, $FF and two patterns, restore.
+; It also clears the menu: the report of a faulty PRAM needs the rows.
 PRAMTEST
-        MOVEM.L D0-D2/A0-A1,-(SP)
-        BSR     CLRRES
-        CLR.W   NFAIL(A5)
+        MOVEM.L D1/A0-A2,-(SP)
+        MOVEQ   #RMENU,D1
+        BSR     CLRFROM
         LEA     STEST,A0
         BSR     PRINT
-
-        ; 1. back up the PRAM
-        LEA     SSTEP1,A0
+        LEA     SSTEP1,A0       ; back up the PRAM
         BSR     PRINT
         LEA     PMSAVE(A5),A1
         BSR     READPM
         LEA     SDONE,A0
         BSR     PRINT
-
-        ; 2. all $00
-        LEA     SSTEP2,A0
-        BSR     PRINT
-        MOVEQ   #$00,D0
-        BSR     FILLTEST
-
-        ; 3. all $FF
-        LEA     SSTEP3,A0
-        BSR     PRINT
-        MOVEQ   #-1,D0
-        BSR     FILLTEST
-
-        ; 4. restore the PRAM from the backup, and verify it
-        LEA     SSTEP4,A0
-        BSR     PRINT
-        LEA     PMSAVE(A5),A1
-        BSR     WRITEPM
-        BSR     VERIFYPM
-        BSR     REPORT
-        TST.W   BADCNT(A5)
-        BEQ.S   @1
-        LEA     SNORESTO,A0
-        BSR     PRINT
-
-@1      LEA     SPASSED,A0
+        LEA     SPMSTEPS,A2
+        BSR     TSTSTEPS        ; test and restore it
+        LEA     SPASSED,A0
         TST.W   NFAIL(A5)
-        BEQ.S   @2
+        BEQ.S   @1
         LEA     SFAILED,A0
-@2      BSR     PRINT
-        MOVEM.L (SP)+,D0-D2/A0-A1
+@1      BSR     PRINT
+        BSR     DIAGNOSE
+        MOVEM.L (SP)+,D1/A0-A2
         RTS
 
 
-; FIXCKSUM -- choice 2: write the right checksum word to PRAM bytes 62-63
+; RAMTEST -- choice 2: test all of the static RAM that the 68000 shares with
+; the floppy disk controller (a 6504). The controller keeps its variables,
+; stack and sector buffer there, so it must not run during the test:
+;   - The command $88 makes it wait in its ROM. It clears the command byte
+;     (offset 0) when it takes the command, and from then on it only reads
+;     offset 0, until this byte is $69 and then $96. The test never writes
+;     these two values there.
+;   - After the test, $69 and $96 make it start again as after a reset: it
+;     clears its variables (up to offset $BF, so never the PRAM) and sets its
+;     ROM version again, which shows that it runs.
+; See WaitRom and Restart in the sources of I/O ROM 88 (bitsavers.org,
+; Lisa_IO_ROM_88_Sources.zip); the I/O ROMs A8 and 40 have the same code.
+RAMTEST MOVEM.L D0-D1/A0-A2,-(SP)
+        BSR     CLS
+        LEA     SRTITLE,A0
+        BSR     PRINT
+        MOVE.L  #SRADDR,A2
+        BSR     WAITGO          ; ready for a command?
+        BNE.S   @1
+        MOVE.B  FDROMID(A2),ROMID(A5)
+        MOVE.B  #FDSLEEP,(A2)
+        BSR     WAITGO          ; command taken?
+        BEQ.S   @2
+        CLR.B   (A2)
+@1      LEA     SRNOWAIT,A0     ; "NO ANSWER", nothing tested
+        BSR     PRINT
+        BRA     @9
+@2      MOVE.W  #10000,D0       ; let it reach its wait loop
+@3      DBRA    D0,@3
+        LEA     SROK,A0
+        BSR     PRINT
+
+        MOVE.L  #SRADDR,MEMADR(A5)
+        MOVE.W  #SRSIZE,MEMSIZ(A5)
+        LEA     SRSAVE,A0       ; back up the static RAM
+        BSR     PRINT
+        LEA     STACKTOP+BUFSAVE,A1
+        BSR     READPM
+        LEA     SDONE,A0
+        BSR     PRINT
+        MOVE.L  A2,-(SP)
+        LEA     SSRSTEPS,A2
+        BSR     TSTSTEPS        ; test and restore it
+        MOVE.L  (SP)+,A2
+        MOVE.L  #PMADDR,MEMADR(A5)
+        MOVE.W  #PMSIZE,MEMSIZ(A5)
+
+        LEA     SRWAKE,A0       ; start the controller again
+        BSR     PRINT
+        CLR.B   FDROMID(A2)
+        MOVE.B  #FDWAKE1,(A2)
+        MOVE.W  #1000,D0        ; let it see the first value
+@4      DBRA    D0,@4
+        MOVE.B  #FDWAKE2,(A2)
+        MOVE.B  ROMID(A5),D1
+        MOVE.L  #FDTIME,D0
+@5      CMP.B   FDROMID(A2),D1  ; is its ROM version back?
+        BEQ.S   @6
+        SUBQ.L  #1,D0
+        BNE.S   @5
+        CLR.B   (A2)
+        MOVE.B  D1,FDROMID(A2)
+        LEA     SRNOWAKE,A0     ; "NO ANSWER"
+        BRA.S   @7
+@6      LEA     SROK,A0
+@7      BSR     PRINT
+
+        LEA     SRPASSED,A0
+        TST.W   NFAIL(A5)
+        BEQ.S   @8
+        LEA     SFAILED,A0
+@8      BSR     PRINT
+        BSR     DIAGNOSE
+@9      MOVEM.L (SP)+,D0-D1/A0-A2
+        RTS
+
+; WAITGO -- wait until the command byte of the floppy disk controller, at
+; (A2), is 0: it took the last command. Z is clear if it does not in time
+WAITGO  MOVE.L  D0,-(SP)
+        MOVE.L  #FDTIME,D0
+@1      TST.B   (A2)
+        BEQ.S   @2
+        SUBQ.L  #1,D0
+        BNE.S   @1
+@2      MOVE.L  (SP)+,D0        ; (changes Z)
+        TST.B   (A2)
+        RTS
+
+
+; TSTSTEPS -- test the memory at MEMADR with $00, $FF and two patterns, then
+; restore it from the backup at (A1). A2 = the texts to print: the 5 steps and
+; the warning after a failed restore. Sets NFAIL, DATBITS, PATBITS, ADRBITS
+TSTSTEPS
+        MOVEM.L D0-D1/A0,-(SP)
+        CLR.W   NFAIL(A5)
+        CLR.B   DATBITS(A5)
+        CLR.B   PATBITS(A5)
+        CLR.L   ADRBITS(A5)
+        MOVEQ   #0,D1           ; step
+        BSR.S   @10
+        MOVEQ   #$00,D0         ; all $00
+        BSR     FILLTEST
+        BSR.S   @10
+        MOVEQ   #-1,D0          ; all $FF
+        BSR     FILLTEST
+        BSR.S   @10
+        MOVEQ   #$00,D0         ; different values
+        BSR     PATTEST
+        BSR.S   @10
+        MOVEQ   #-1,D0          ; the inverse of those values
+        BSR     PATTEST
+        BSR.S   @10             ; restore
+        BSR     WRITEPM
+        BSR     VERIFYPM
+        BSR     REPORT
+        MOVE.B  BADBITS(A5),D0
+        OR.B    D0,PATBITS(A5)
+        TST.W   BADCNT(A5)
+        BEQ.S   @1
+        BSR.S   @10             ; the warning
+@1      MOVEM.L (SP)+,D0-D1/A0
+        RTS
+
+@10     MOVE.L  A2,A0           ; print the next text
+        MOVE.W  D1,D0
+        BSR     NTHSTR
+        BSR     PRINT
+        ADDQ.W  #1,D1
+        RTS
+
+
+; FIXCKSUM -- choice 3: write the right checksum word to PRAM bytes 62-63
 FIXCKSUM
         MOVEM.L D0-D3/A0-A1,-(SP)
         BSR     CLRRES
@@ -520,7 +661,7 @@ PRNIB   MOVE.B  0(A1,D0.W),D0
         AND.W   #15,D0
         BRA     PRDEC
 
-; LOS3MENU -- choice 3: the "LOS 3.x utils" submenu; returns on choice 4
+; LOS3MENU -- choice 4: the "LOS 3.x utils" submenu; returns on choice 4
 LOS3MENU
         MOVEM.L D0-D1/A0-A1,-(SP)
 @1      BSR     CLS
@@ -996,7 +1137,7 @@ ASSIGN  MOVEM.L D0-D5/A0-A3,-(SP)
         RTS
 
 
-; SHUTDOWN -- choice 4, and the power button: switch the Lisa off
+; SHUTDOWN -- choice 5, and the power button: switch the Lisa off
 SHUTDOWN
         BSR     CLRRES
         LEA     SOFF,A0
@@ -1004,19 +1145,157 @@ SHUTDOWN
         BRA     POWEROFF
 
 
-; FILLTEST -- write the byte D0 to all PRAM bytes, read back, report
+; FILLTEST -- write the byte D0 to all bytes at MEMADR, read back, report
 FILLTEST
         MOVEM.L D1/A1,-(SP)
-        LEA     PMFILL(A5),A1
-        MOVEQ   #PMSIZE-1,D1
+        LEA     STACKTOP+BUFFILL,A1
+        MOVE.W  MEMSIZ(A5),D1
+        SUBQ.W  #1,D1
 @1      MOVE.B  D0,(A1)+
         DBRA    D1,@1
-        LEA     PMFILL(A5),A1
+        LEA     STACKTOP+BUFFILL,A1
         BSR     WRITEPM
         BSR     VERIFYPM
         BSR     REPORT
+        MOVE.B  BADBITS(A5),D1
+        OR.B    D1,DATBITS(A5)
         MOVEM.L (SP)+,D1/A1
         RTS
+
+
+; PATTEST -- write a different value to each byte at MEMADR (inverted if D0 is
+; $FF), read back, report, and look for address bits without effect.
+;
+; The value for an offset is the EOR of the PATCOLS bytes of its 1 bits. The
+; memory is in two RAM chips of 4 bits each, so PATCOLS is chosen such that:
+;   - the 64 values for the PRAM are all different (the 1024 values for the
+;     whole static RAM cannot be: each one is used 4 times);
+;   - each address bit, and each pair of them, changes the value in both chips
+;     (a chip that ignores an address bit cannot pass);
+;   - no two data bits are always equal or always opposite (data lines that
+;     are shorted together cannot pass);
+;   - offset 0 gets $00 or $FF, and with one address bit stuck, never $69 or
+;     $96, which would wake up the floppy disk controller (see RAMTEST).
+PATTEST MOVEM.L D0-D4/A0-A1,-(SP)
+        LEA     STACKTOP+BUFFILL,A1
+        MOVEQ   #0,D1           ; offset
+@1      MOVE.B  D0,D3
+        MOVE.W  D1,D2
+        LEA     PATCOLS,A0
+@2      MOVE.B  (A0)+,D4
+        LSR.W   #1,D2           ; the next bit of the offset
+        BCC.S   @3
+        EOR.B   D4,D3
+@3      TST.W   D2
+        BNE.S   @2
+        MOVE.B  D3,(A1)+
+        ADDQ.W  #1,D1
+        CMP.W   MEMSIZ(A5),D1
+        BLO.S   @1
+        LEA     STACKTOP+BUFFILL,A1
+        BSR     WRITEPM
+        BSR     VERIFYPM
+        BSR     REPORT
+        MOVE.B  BADBITS(A5),D1
+        OR.B    D1,PATBITS(A5)
+        TST.W   BADCNT(A5)
+        BEQ.S   @4
+        LEA     STACKTOP+BUFREAD,A1 ; what the memory holds now
+        BSR     READPM
+        LEA     ADRBITS(A5),A0
+        MOVEQ   #$0F,D0         ; the chip of bits 0-3
+        BSR     ADRTEST
+        ADDQ.L  #2,A0
+        MOVE.B  #$F0,D0         ; the chip of bits 4-7
+        BSR     ADRTEST
+@4      MOVEM.L (SP)+,D0-D4/A0-A1
+        RTS
+
+PATCOLS .BYTE   $83,$DA,$FD,$E2,$B5,$7C,$11,$24,$46,$98
+
+; ADRTEST -- (A1) is the memory as read after PATTEST wrote its pattern, D0 the
+; mask of the data bits of one RAM chip. An address bit has no effect if every
+; two offsets that differ only in this bit read the same: set it in the word (A0)
+ADRTEST MOVEM.L D1-D4,-(SP)
+        MOVEQ   #1,D1           ; the address bit, as a mask
+@1      MOVEQ   #0,D2           ; offset
+@2      MOVE.W  D2,D3
+        EOR.W   D1,D3           ; the other offset
+        MOVE.B  0(A1,D2.W),D4
+        MOVE.B  0(A1,D3.W),D3
+        EOR.B   D3,D4
+        AND.B   D0,D4
+        BNE.S   @3              ; different: this address bit works
+        ADDQ.W  #1,D2
+        CMP.W   MEMSIZ(A5),D2
+        BLO.S   @2
+        OR.W    D1,(A0)
+@3      ADD.W   D1,D1
+        CMP.W   MEMSIZ(A5),D1
+        BLO.S   @1
+        MOVEM.L (SP)+,D1-D4
+        RTS
+
+
+; DIAGNOSE -- after PRAMTEST or RAMTEST: for each of the two RAM chips that failed, say
+; which data bits or address bits are bad. Prints nothing if all is well.
+DIAGNOSE
+        MOVEM.L D0-D3/A0-A1,-(SP)
+        MOVEQ   #0,D3           ; number of bad chips
+        LEA     SCHIPLO,A1
+        MOVEQ   #$0F,D1
+        MOVE.W  ADRBITS(A5),D2
+        BSR.S   DIAGCHIP
+        LEA     SCHIPHI,A1
+        MOVE.B  #$F0,D1
+        MOVE.W  ADRBITS+2(A5),D2
+        BSR.S   DIAGCHIP
+        CMP.W   #2,D3
+        BNE.S   @1
+        LEA     SBOTH,A0
+        BSR     PRINT
+@1      MOVEM.L (SP)+,D0-D3/A0-A1
+        RTS
+
+; DIAGCHIP -- one chip: A1 = its name, D1 = the mask of its data bits, D2 =
+; its bad address bits; adds 1 to D3 if the chip is bad. Bad data bits can
+; also look like address bits without effect, so they come first.
+DIAGCHIP
+        LEA     SDIAGDAT,A0
+        MOVEQ   #0,D0
+        MOVE.B  DATBITS(A5),D0
+        AND.B   D1,D0
+        BNE.S   @1
+        LEA     SDIAGADR,A0
+        MOVE.B  PATBITS(A5),D0
+        AND.B   D1,D0
+        BEQ.S   @4              ; this chip is good
+        TST.W   D2
+        BEQ.S   @5
+        MOVE.W  D2,D0
+        BRA.S   @1
+@5      LEA     SDIAGMIX,A0
+@1      ADDQ.W  #1,D3
+        MOVE.L  A0,-(SP)
+        MOVE.L  A1,A0
+        BSR     PRINT
+        MOVE.L  (SP)+,A0
+        BSR     PRINT
+        MOVE.W  D0,D1           ; list the bits that are set in D0
+        MOVEQ   #0,D2
+@2      LSR.W   #1,D1
+        BCC.S   @3
+        MOVEQ   #$20,D0
+        BSR     PUTCH
+        MOVEQ   #$30,D0
+        ADD.B   D2,D0
+        BSR     PUTCH
+@3      ADDQ.W  #1,D2
+        CMP.W   #10,D2
+        BLO.S   @2
+        MOVEQ   #10,D0
+        BSR     PUTCH
+@4      RTS
 
 
 ; REPORT -- print the result of the last VERIFYPM, count a failure
@@ -1034,7 +1313,12 @@ REPORT  MOVEM.L D0/A0,-(SP)
         LEA     SFAIL2,A0       ; " byte(s) wrong, the first at offset $"
         BSR     PRINT
         MOVE.W  BADOFS(A5),D0
-        BSR     PRHEX2
+        CMP.W   #PMSIZE,MEMSIZ(A5)
+        BEQ.S   @3
+        BSR     PRHEX4          ; the static RAM needs 3 digits
+        BRA.S   @4
+@3      BSR     PRHEX2
+@4
         LEA     SFAIL3,A0       ; ": read $"
         BSR     PRINT
         MOVE.B  BADGOT(A5),D0
@@ -1051,47 +1335,59 @@ REPORT  MOVEM.L D0/A0,-(SP)
 
 ; ---- PRAM access ---------------------------------------------------------
 
-; READPM -- copy the 64 PRAM bytes to (A1)
+; These routines work on the MEMSIZ bytes at MEMADR: the PRAM, or the whole
+; static RAM during RAMTEST.
+
+; READPM -- copy the memory to (A1)
 READPM  MOVEM.L D0/A0-A1,-(SP)
-        MOVE.L  #PMADDR,A0
-        MOVEQ   #PMSIZE-1,D0
+        MOVE.L  MEMADR(A5),A0
+        MOVE.W  MEMSIZ(A5),D0
+        SUBQ.W  #1,D0
 @1      MOVE.B  (A0),(A1)+
         ADDQ.L  #2,A0
         DBRA    D0,@1
         MOVEM.L (SP)+,D0/A0-A1
         RTS
 
-; WRITEPM -- write the 64 bytes at (A1) to the PRAM
+; WRITEPM -- write the bytes at (A1) to the memory
 WRITEPM MOVEM.L D0/A0-A1,-(SP)
-        MOVE.L  #PMADDR,A0
-        MOVEQ   #PMSIZE-1,D0
+        MOVE.L  MEMADR(A5),A0
+        MOVE.W  MEMSIZ(A5),D0
+        SUBQ.W  #1,D0
 @1      MOVE.B  (A1)+,(A0)
         ADDQ.L  #2,A0
         DBRA    D0,@1
         MOVEM.L (SP)+,D0/A0-A1
         RTS
 
-; VERIFYPM -- compare the PRAM with the 64 bytes at (A1): sets BADCNT (0 = all
-; equal) and, for the first difference, BADOFS, BADGOT and BADEXP
+; VERIFYPM -- compare the memory with the bytes at (A1): sets BADCNT (0 = all
+; equal), BADBITS (the wrong bits of all bytes) and, for the first difference,
+; BADOFS, BADGOT and BADEXP. It goes from the last byte to the first one: in
+; LisaEm, an access to offset 0 of the static RAM changes other bytes
 VERIFYPM
         MOVEM.L D0-D2/A0-A1,-(SP)
         CLR.W   BADCNT(A5)
-        MOVE.L  #PMADDR,A0
-        MOVEQ   #0,D1           ; offset
-@1      MOVE.B  (A0),D0
-        MOVE.B  (A1)+,D2
+        CLR.B   BADBITS(A5)
+        MOVE.L  MEMADR(A5),A0
+        MOVEQ   #0,D1
+        MOVE.W  MEMSIZ(A5),D1   ; offset + 1
+        ADD.L   D1,A1
+        ADD.L   D1,A0
+        ADD.L   D1,A0
+@1      SUBQ.W  #1,D1           ; offset
+        SUBQ.L  #2,A0
+        MOVE.B  (A0),D0
+        MOVE.B  -(A1),D2
         CMP.B   D2,D0
         BEQ.S   @2
-        TST.W   BADCNT(A5)
-        BNE.S   @3
         MOVE.W  D1,BADOFS(A5)
         MOVE.B  D0,BADGOT(A5)
         MOVE.B  D2,BADEXP(A5)
-@3      ADDQ.W  #1,BADCNT(A5)
-@2      ADDQ.L  #2,A0
-        ADDQ.W  #1,D1
-        CMP.W   #PMSIZE,D1
-        BLO.S   @1
+        ADDQ.W  #1,BADCNT(A5)
+        EOR.B   D2,D0
+        OR.B    D0,BADBITS(A5)
+@2      TST.W   D1
+        BNE.S   @1
         MOVEM.L (SP)+,D0-D2/A0-A1
         RTS
 
@@ -1199,16 +1495,28 @@ CLS     MOVEM.L D0/A0,-(SP)
         RTS
 
 ; CLRRES -- clear the results area (rows RRESULT..), cursor to its start
-CLRRES  MOVEM.L D0-D1/A0,-(SP)
-        MOVE.L  SCRBASE(A5),A0
-        ADD.L   #ROWBYTE*RRESULT,A0
-        MOVE.W  #SCRROWS-RRESULT*ROWBYTE/2-1,D0  ; left to right: ((36-23)*900/2)-1
-@1      CLR.W   (A0)+
-        DBRA    D0,@1
-        MOVEQ   #0,D0
+CLRRES  MOVE.L  D1,-(SP)
         MOVEQ   #RRESULT,D1
+        BSR.S   CLRFROM
+        MOVE.L  (SP)+,D1
+        RTS
+
+; CLRFROM -- clear the screen from text row D1.W to its end, cursor to the
+; start of that row
+CLRFROM MOVEM.L D0-D2/A0,-(SP)
+        MOVE.W  D1,D0
+        MULU    #ROWBYTE,D0
+        MOVE.L  SCRBASE(A5),A0
+        ADD.L   D0,A0
+        MOVE.W  #SCRROWS,D2
+        SUB.W   D1,D2
+        MULU    #ROWBYTE/2,D2   ; words to clear
+        SUBQ.W  #1,D2
+@1      CLR.W   (A0)+
+        DBRA    D2,@1
+        MOVEQ   #0,D0
         BSR.S   GOTOXY
-        MOVEM.L (SP)+,D0-D1/A0
+        MOVEM.L (SP)+,D0-D2/A0
         RTS
 
 ; GOTOXY -- text cursor to column D0, row D1
@@ -1366,16 +1674,18 @@ SWRITEX .ASCII  'This version is not known: the PRAM was not written by LOS 1.0-
         .BYTE   0
 SMENU1  .ASCII  '1. PRAM Test'
         .BYTE   10
-        .ASCII  '2. Fix checksum'
+        .ASCII  '2. Full 1 KB static RAM test (it includes the PRAM)'
+        .BYTE   10
+        .ASCII  '3. Fix checksum'
         .BYTE   0
 SMENU2  .ASCII  ' (not necessary, checksum is OK)'
         .BYTE   0
 SMENU3  .BYTE   10
-        .ASCII  '3. LOS 3.x utils'
+        .ASCII  '4. LOS 3.x utils'
         .BYTE   10
-        .ASCII  '4. Shutdown'
+        .ASCII  '5. Shutdown'
         .BYTE   10,10
-        .ASCII  'Type 1, 2, 3 or 4.'
+        .ASCII  'Type 1, 2, 3, 4 or 5.'
         .BYTE   0
 SL3TITLE .ASCII 'LOS 3.x utils'
         .BYTE   10
@@ -1475,12 +1785,58 @@ STEST   .ASCII  'PRAM Test'
         .BYTE   10,0
 SSTEP1  .ASCII  '  Saving the 64 PRAM bytes in RAM ................. '
         .BYTE   0
-SSTEP2  .ASCII  '  Writing $00 to all PRAM bytes and reading back .. '
+SPMSTEPS .ASCII  '  Writing $00 to all PRAM bytes and reading back .. '
         .BYTE   0
-SSTEP3  .ASCII  '  Writing $FF to all PRAM bytes and reading back .. '
+        .ASCII  '  Writing $FF to all PRAM bytes and reading back .. '
         .BYTE   0
-SSTEP4  .ASCII  '  Restoring the saved PRAM bytes and reading back . '
+        .ASCII  '  Writing a different value to each byte .......... '
         .BYTE   0
+        .ASCII  '  Writing the inverse of those values ............. '
+        .BYTE   0
+        .ASCII  '  Restoring the saved PRAM bytes and reading back . '
+        .BYTE   0
+         .ASCII '  WARNING: the PRAM could not be restored to its old contents!'
+        .BYTE   10,0
+SRTITLE .ASCII  'Full 1 KB static RAM test (it includes the PRAM)'
+        .BYTE   10
+        .ASCII  '------------------------------------------------'
+        .BYTE   10
+        .ASCII  'The static RAM at the odd addresses $FCC001..$FCC7FF, which the 68000 shares with the'
+        .BYTE   10
+        .ASCII  'floppy disk controller. The PRAM is a part of it (offsets $C0-$FF).'
+        .BYTE   10,10
+        .ASCII  '  Telling the floppy controller to wait ........... '
+        .BYTE   0
+SRSAVE  .ASCII  '  Saving the 1024 bytes in RAM .................... '
+        .BYTE   0
+SSRSTEPS .ASCII '  Writing $00 to all bytes and reading back ....... '
+        .BYTE   0
+        .ASCII  '  Writing $FF to all bytes and reading back ....... '
+        .BYTE   0
+        .ASCII  '  Writing varying values .......................... '
+        .BYTE   0
+        .ASCII  '  Writing the inverse of those values ............. '
+        .BYTE   0
+        .ASCII  '  Restoring the saved bytes and reading back ...... '
+        .BYTE   0
+        .ASCII  '  WARNING: the old contents, with the PRAM, could not be restored!'
+        .BYTE   10,0
+SRWAKE  .ASCII  '  Restarting the floppy controller ................ '
+        .BYTE   0
+SROK    .ASCII  'OK'
+        .BYTE   10,0
+SRNOWAIT .ASCII 'NO ANSWER'
+        .BYTE   10
+        .ASCII  '  The floppy controller did not take the command: nothing was tested.'
+        .BYTE   10
+        .ASCII  '  Bad static RAM can be the cause, because the controller needs it to run.'
+        .BYTE   10
+        .ASCII  '  Try the PRAM Test: it does not need the controller.'
+        .BYTE   10,0
+SRNOWAKE .ASCII 'NO ANSWER'
+        .BYTE   10,0
+SRPASSED .ASCII '  Result: PASSED. The PRAM contents are unchanged.'
+        .BYTE   10,0
 SDONE   .ASCII  'done'
         .BYTE   10,0
 SFAIL1  .ASCII  'FAILED'
@@ -1493,11 +1849,23 @@ SFAIL3  .ASCII  ': read $'
         .BYTE   0
 SFAIL4  .ASCII  ', expected $'
         .BYTE   0
-SNORESTO .ASCII '  WARNING: the PRAM could not be restored to its old contents!'
-        .BYTE   10,0
 SPASSED .ASCII  '  Result: PASSED. The PRAM contents are unchanged.'
         .BYTE   10,0
 SFAILED .ASCII  '  Result: FAILED.'
+        .BYTE   10,0
+; The chip positions are those of the Lisa 2/5 I/O board: sheet "Floppy Disk
+; Controller" of github.com/alexthecat123/Lisa-PCBs, "2-5 I-O Board Schematic.pdf"
+SCHIPLO .ASCII  '  RAM chip U1B, bits 0-3: '
+        .BYTE   0
+SCHIPHI .ASCII  '  RAM chip U2B, bits 4-7: '
+        .BYTE   0
+SDIAGDAT .ASCII 'bad data bit(s)'
+        .BYTE   0
+SDIAGADR .ASCII 'no effect of address bit(s)'
+        .BYTE   0
+SDIAGMIX .ASCII 'shorted lines or bad chip, wrong bit(s)'
+        .BYTE   0
+SBOTH   .ASCII  '  Both RAM chips fail: first check what they share (power, address, control).'
         .BYTE   10,0
 SFIX    .ASCII  'Fix checksum'
         .BYTE   10
@@ -1609,7 +1977,7 @@ SASTITLE .ASCII 'Assign all parallel ports in LOS 3.x to ProFile'
         .BYTE   10
         .ASCII  '-----------------------------------------------'
         .BYTE   10,0
-SASCKBAD .ASCII '  The PRAM checksum is wrong: fix it first (choice 2). Nothing changed.'
+SASCKBAD .ASCII '  The PRAM checksum is wrong: fix it first (choice 3). Nothing changed.'
         .BYTE   10,0
 SASNONE .ASCII  '  Nothing to do: every parallel port already has the Profile driver.'
         .BYTE   10,0

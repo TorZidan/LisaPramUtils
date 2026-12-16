@@ -8,17 +8,22 @@ As long as the Lisa is plugged into a power outlet, the PRAM persists shutdowns 
 This tool is a stand-alone "PRAM tester and configuration tool" for the Apple Lisa. It boots from a
 ProFile hard disk image (ESProfile, IDEFile, Cameo/Aphid, X/ProFile, LisaEm) or from a
 400K floppy, shows the 64 bytes of the Lisa's parameter memory (PRAM),
-and offers four choices:
+and offers five choices:
 
 1. **PRAM Test**: saves the 64 PRAM bytes in RAM, writes `$00` to all of them and reads
-   them back, writes `$FF` to all of them and reads them back, then restores the PRAM
-   from the saved copy and reads it back.
-2. **Fix checksum**: computes the right checksum word and writes it to PRAM bytes 62-63
+   them back, does the same with `$FF`, with a different value in each byte, and with the
+   inverse of those values, then restores the PRAM from the saved copy and reads it back.
+   After a failure it names the RAM chip and the bad bits, see
+   [What the PRAM Test finds](#what-the-pram-test-finds).
+2. **Full 1 KB static RAM test (it includes the PRAM)**: the same test for the whole static RAM that the PRAM is a
+   part of, and that the floppy disk controller uses, see
+   [The full 1 KB static RAM test](#the-full-1-kb-static-ram-test).
+3. **Fix checksum**: computes the right checksum word and writes it to PRAM bytes 62-63
    (only those two bytes), then reads the PRAM back and checks it. When the checksum is
    already right, the menu says "(not necessary, checksum is OK)" and the choice writes
    nothing. The checksum alone does not make the PRAM valid for LOS 3.x, which also needs
    version 4; the program then says so.
-3. **LOS 3.x utils**: a submenu. When LOS 3.x would reject the PRAM (a wrong checksum or
+4. **LOS 3.x utils**: a submenu. When LOS 3.x would reject the PRAM (a wrong checksum or
    a version other than 4), it says so at the top, with the checksum result and the
    version, and points to option 1.
    1. **Write good default values for LOS 3.x**: the values that LOS 3.x itself uses for
@@ -46,11 +51,11 @@ and offers four choices:
       the changes and writes them only after you type `Y`: the new device list, CDcount, a
       time stamp one higher (so LOS 3.x copies the new PRAM to its boot disk at the next
       boot) and the checksum (PRAM bytes 2-3 and 9-63; bytes 4-8 are never written). It
-      needs version 4 and a right checksum (choice 2 of the main menu fixes the checksum).
+      needs version 4 and a right checksum (choice 3 of the main menu fixes the checksum).
    4. **Back to the main menu**.
 
    After choice 1, 2 or 3, a key returns to this submenu.
-4. **Shutdown**: switches the Lisa off.
+5. **Shutdown**: switches the Lisa off.
 
 
 ![The PRAM Test, on a real Lisa](docs/pram_test_on_real_lisa.jpg)
@@ -60,7 +65,9 @@ and offers four choices:
 
 ![The PRAM Test, run in the test emulator](docs/pram_test.png)
 
-(The screenshot comes from the test emulator, see [Tests](#tests).)
+![The full 1 KB static RAM test, run in the test emulator](docs/ram_test.png)
+
+(The screenshots come from the test emulator, see [Tests](#tests).)
 
 ## How to use it
 
@@ -84,23 +91,25 @@ and version 4, its format; otherwise it loads the PRAM from its boot disk.) From
 also names the systems that likely wrote the PRAM last: version 2 for LOS 1.0, LOS 2.0
 or MacWorks XL 3.0, version 4 for LOS 3.0 or 3.1. This is a hint, not proof: a system
 rewrites the PRAM only when the user changes a setting or when it finds the PRAM invalid
-at boot (LOS 1.0 booted after LOS 2.0 leaves LOS 2.0's PRAM as it is). Type `1`, `2` or `3`
-(the main keys or the keypad). Choice 4, or the Lisa's power button (while the menu waits
+at boot (LOS 1.0 booted after LOS 2.0 leaves LOS 2.0's PRAM as it is). Type `1` to `4`
+(the main keys or the keypad). Choice 5, or the Lisa's power button (while the menu waits
 for a key), switches the Lisa off, the way LOS does it (`PowerDown` in `libhw-MACHINE`):
 it sends the COPS command `$21` (power off, timer off, clock on), using the handshake of
 `COPSCMD` in `LIBHW-DRIVERS`. The COPS reports the power button as the bytes `$80 $FB`.
 
 The PRAM Test leaves the PRAM as it found it, unless the PRAM is faulty: then it shows
 which bytes it could not restore. Do not switch the Lisa off during the test (it takes a
-fraction of a second): the PRAM would be left all `$00` or all `$FF`, which is an invalid
+fraction of a second): the PRAM would be left with test values, which is an invalid
 PRAM, and LOS would load the PRAM from the snapshot on its boot volume at the next boot.
 
 **LisaEm:** turn off *Boot ROM speedup hacks* in the LisaEm preferences (config key
-`cheatromtests`) before running the PRAM Test. With it on, LisaEm clears bit 6 of every
+`cheatromtests`) before running the PRAM Test or the full
+static RAM test, and restart the emulated Lisa. With it on (the default), LisaEm clears bit 6 of every
 byte written to `$FCC18D` (PRAM offset `$06`, the boot ROM's memory-test setting) when
 the boot ROM is version F or later (`lisa_wb_Oxc000_flopmem()` in `memory.c`). The `$FF`
-step then fails with "the first at offset $06: read $BF, expected $FF". A real Lisa does
-not do this.
+step then fails with "the first at offset $06: read $BF, expected $FF", the step with the
+inverse values fails too, and the test blames bit 6. (The full test shows this byte as
+offset `$00C6`.) This comes from LisaEm, not from the PRAM: a real Lisa passes both tests.
 
 A failing test shows the number of wrong bytes, and the first one:
 
@@ -109,10 +118,85 @@ A failing test shows the number of wrong bytes, and the first one:
       64 byte(s) wrong, the first at offset $00: read $0F, expected $FF
 ```
 
+### What the PRAM Test finds
+
+The PRAM is in two static RAM chips (type 2114 or 444C, 4 data bits each) on the I/O
+board. On the Lisa 2/5 I/O board, **U1B** holds bits 0-3 of every byte and **U2B** holds
+bits 4-7 (sheet "Floppy Disk Controller" of the
+[schematic](https://github.com/alexthecat123/Lisa-PCBs/blob/main/2-5%20I-O%20Board%20Schematic.pdf)
+in alexthecat123's Lisa-PCBs). On another I/O board, such as the one of the Lisa 2/10, the
+chips may have other positions: look up which one holds which bits. After a failure, the test prints a line
+for each chip that failed:
+
+| Message | Meaning |
+|---------|---------|
+| `bad data bit(s) 0 2` | these bits were wrong in the `$00` or `$FF` step: a bad chip, or a bad connection of its data lines |
+| `no effect of address bit(s) 3` | bytes whose offsets differ only in this bit share one cell: an address line of the chip is stuck or not connected |
+| `shorted lines or bad chip, wrong bit(s) 1 5` | only the steps with different values (or the restore) failed, in another way: for example two data lines or two address lines shorted together |
+
+Bit 0 is the lowest bit. Address bit N of a PRAM offset is bit N+1 of the 68000 address,
+because the PRAM uses only odd addresses. On the Lisa 2/5 board, these are the chip pins
+to check:
+
+| Data bit | Pin | | Address bit | Pin of both chips |
+|----------|-----|-|-------------|-------------------|
+| 0 (U1B), 4 (U2B) | 14 | | 0 | 5 |
+| 1 (U1B), 5 (U2B) | 13 | | 1 | 6 |
+| 2 (U1B), 6 (U2B) | 12 | | 2 | 7 |
+| 3 (U1B), 7 (U2B) | 11 | | 3 | 4 |
+| | | | 4 | 3 |
+| | | | 5 | 2 |
+
+When both chips fail, first check what they
+share (power, address and control lines): two bad chips are less likely. The messages are
+a hint where to look, not proof that a chip is bad.
+
+The steps with different values are needed for the address lines: when all bytes hold the
+same value, a byte that lands in the wrong cell goes unnoticed.
+
+**Not tested:** the 64 bytes are only a part of these chips, which hold 1 KB together, so
+the PRAM Test covers 6 of their 10 address lines and 1/16 of their cells. The next test
+covers all of them.
+
+### The full 1 KB static RAM test
+
+This test does the same steps, with the same messages, for all 1024 bytes at the odd
+addresses `$FCC001`..`$FCC7FF`. The offsets and address bits it shows count from
+`$FCC001`: the PRAM is at offsets `$C0`-`$FF`. Address bits 6, 7, 8 and 9 are pins 1, 17,
+16 and 15 of both chips on the Lisa 2/5 board.
+
+The floppy disk controller (a 6504 processor) keeps its variables, its stack and its sector
+buffer in this RAM, so it must not run during the test:
+
+1. The command `$88` makes the controller wait in its ROM, where it only reads the byte at
+   offset 0.
+2. The program saves the 1024 bytes, tests them, and restores them.
+3. The values `$69` and `$96` at offset 0 make the controller start again, as after a
+   reset. It clears its variables, but not the PRAM. The program waits until the
+   controller has set its ROM version (offset `$18`) again; this takes a few seconds.
+
+This follows the [source code of I/O ROM 88](http://bitsavers.trailing-edge.com/bits/Apple/Lisa/firmware/)
+(`WaitRom` and `Restart`); the I/O ROMs A8 (Lisa 2) and 40 (Lisa 1) have the same code.
+
+* If the controller does not take the command (`NO ANSWER`, after about 10 seconds),
+  nothing is tested. Very bad static RAM can be the cause: the controller needs it to run.
+  The PRAM Test does not need the controller.
+* If the controller does not start again (`NO ANSWER` at that step), switch the Lisa off before you use a floppy disk.
+  LisaEm always shows `NO ANSWER` here, because it does not emulate the restart; this does
+  not count as a failure.
+* As with the PRAM Test, do not switch the Lisa off during the test: the PRAM would be lost.
+
+This test passes on a real Lisa. In LisaEm, first turn off *Boot ROM speedup hacks*, see
+[How to use it](#how-to-use-it).
+
 ## PRAM layout
 
 The PRAM lives at the odd addresses `$FCC181`..`$FCC1FF` of the I/O
-board's shared memory (`INIT_READ_PM`/`INIT_WRITE_PM` in `source-STARASM2.TEXT`).
+board's shared memory (`INIT_READ_PM`/`INIT_WRITE_PM` in `source-STARASM2.TEXT`). This
+shared memory is 1 KB of static RAM at the odd addresses `$FCC001`..`$FCC7FF`, which the
+68000 shares with the floppy disk controller (a 6504 processor). The controller uses the
+rest of it for its commands, variables, stack and sector buffer, but does not access the
+PRAM part (Lisa Hardware Manual, September 1982, sections 2.5.1 and 6.3.1).
 
 The PRAM layout (`pmem` in `SOURCE-STARTUP.TEXT`):
 
@@ -133,8 +217,8 @@ The image is not an LOS volume; it holds just a bootloader and the program:
 | Blocks | Contents |
 |--------|----------|
 | 0-1 | Tom Stepleton's [`bootloader_hd`](https://github.com/stepleton/bootloader_hd) (public domain), unchanged |
-| 2-10 | the program, 512 bytes per block; each block tag holds a checksum and the text `PRAM UTILITIES`, which the boot ROM shows while the block loads; the last block's tag marks the end |
-| 11.. | zeros |
+| 2-27 (for the current program size) | the program, 512 bytes per block; each block tag holds a checksum and the text `PRAM UTILITIES`, which the boot ROM shows while the block loads; the last block's tag marks the end |
+| the rest | zeros |
 
 The boot ROM loads block 0 to `$20000` and runs it (it needs `$AA $AA` in bytes 4-5 of
 the block tag). The bootloader finds the boot port from the boot device byte at `$1B3`,
@@ -153,7 +237,7 @@ GCR), format `$02` (single-sided):
 | Sectors | Contents |
 |---------|----------|
 | 0 | the bootloader; tag `Booo $AA $AA oooot!` (the boot ROM needs `$AA $AA` in tag bytes 4-5) |
-| 1-20 (for the current program size) | the program; each tag holds `PRAM UTILS`, which the boot ROM shows while the sector loads; the last tag is `Last out!` `$00` and the checksum of all program sectors (for each word, `acc := rol16(acc + word)`) |
+| 1-26 (for the current program size) | the program; each tag holds `PRAM UTILS`, which the boot ROM shows while the sector loads; the last tag is `Last out!` `$00` and the checksum of all program sectors (for each word, `acc := rol16(acc + word)`) |
 | the rest | zeros |
 
 The boot ROM loads sector 0 and runs it; the bootloader loads sectors 1.. to `$800`
@@ -225,24 +309,28 @@ python3 tests/test_pramutil.py -v
   type keys (with mouse and clock bytes mixed in), and read the screen back as text with
   the font. They cover: the main screen with a valid PRAM, an all-zero PRAM and a bad
   checksum; the empty top row and left margin on every screen; a passing PRAM Test that restores the PRAM (and the exact sequence of PRAM
-  writes); a PRAM with 4-bit cells; a stuck bit that also breaks the restore; Fix checksum (with
+  writes); a PRAM with 4-bit cells; a stuck bit that also breaks the restore; address bits
+  without effect, in one RAM chip or both; shorted data and address lines;
+  the full static RAM test with a model of the floppy disk controller (a passing test, address
+  faults, bad cells, and a controller that does not answer or does not restart); Fix checksum (with
   the checksum already right, a wrong checksum, and a version-2 PRAM);
   the main menu and the LOS 3.x utils submenu, also with a version-2 PRAM and its
   note for an invalid PRAM; writing the defaults (and cancelling it); decoding the LOS 3.1 Preferences and device
   list; assigning the parallel ports (adds, a replaced printer, a skipped Priam card,
   cancel, a wrong checksum, and the same result as LisaFileSystemTool's
-  `change-boot-id all-parallel`); Shutdown by choice 4 and by the power button (the COPS command `$21`, with LisaEm's
+  `change-boot-id all-parallel`); Shutdown by choice 5 and by the power button (the COPS command `$21`, with LisaEm's
   CRDY behaviour); and ignored keys.
 
 `tools/screenshot.py` runs the program the same way and makes the program screenshots in
-`docs/` (`main_screen.png`, `pram_test.png`, `los3_utils_menu.png`, `los3_defaults.png`,
+`docs/` (`main_screen.png`, `pram_test.png`, `ram_test.png`, `los3_utils_menu.png`, `los3_defaults.png`,
 `los3_preferences.png`, `assign_parallel_ports.png`); run it after changing what the
 program shows. Each comes from a sample PRAM and the keys typed, listed in `SCREENSHOTS`
 in the script. `tools/screenshot.py [--pram sample|los31|los2] OUT.png [KEY ...]` makes a
 single one. These show what the program draws: the other PNGs in `docs/` are screenshots
 of LisaEm.
 
-Not yet tested on a real Lisa, or in LisaEm.
+The PRAM Test and the full static RAM test were also run on a real Lisa, where both pass, and
+in LisaEm (see the note on *Boot ROM speedup hacks* in [How to use it](#how-to-use-it)).
 
 ## Files
 

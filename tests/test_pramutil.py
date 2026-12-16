@@ -12,6 +12,7 @@ usage: python3 tests/test_pramutil.py [-v]
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
 import struct
@@ -271,7 +272,7 @@ class TestProgram(unittest.TestCase):
         self.assertNotIn("VALID", text)
         self.assertIn("Checksum test: OK\n Version 4 means that the PRAM was likely last written by", text)
         self.assertIn("1. PRAM Test", text)
-        self.assertIn("Type 1, 2, 3 or 4.", text)
+        self.assertIn("Type 1, 2, 3, 4 or 5.", text)
         self.assertNotIn("#", text, "unknown glyphs: the screen was not fully cleared")
         self.assertEqual(lisa.model.pram_write_log, [], "showing the PRAM must not write it")
 
@@ -307,15 +308,22 @@ class TestProgram(unittest.TestCase):
         self.assertRegex(text, r"Saving the 64 PRAM bytes in RAM \.+ done")
         self.assertRegex(text, r"Writing \$00 to all PRAM bytes and reading back \.+ OK")
         self.assertRegex(text, r"Writing \$FF to all PRAM bytes and reading back \.+ OK")
+        self.assertRegex(text, r"Writing a different value to each byte \.+ OK")
+        self.assertRegex(text, r"Writing the inverse of those values \.+ OK")
         self.assertRegex(text, r"Restoring the saved PRAM bytes and reading back \. OK")
+        self.assertNotIn("RAM chip", text)
         self.assertIn("Result: PASSED. The PRAM contents are unchanged.", text)
         self.assertIn("Press any key to return to the menu.", text)
         self.assertEqual(lisa.model.pram, pram)
         log = lisa.model.pram_write_log
         self.assertEqual(log[0:64], [(i, 0x00) for i in range(64)])
         self.assertEqual(log[64:128], [(i, 0xFF) for i in range(64)])
-        self.assertEqual(log[128:192], [(i, pram[i]) for i in range(64)])
-        self.assertEqual(len(log), 192)
+        self.assertEqual([i for i, _ in log[128:256]], list(range(64)) * 2)
+        values = [value for _, value in log[128:192]]
+        self.assertEqual(len(set(values)), 64)
+        self.assertEqual([value for _, value in log[192:256]], [value ^ 0xFF for value in values])
+        self.assertEqual(log[256:320], [(i, pram[i]) for i in range(64)])
+        self.assertEqual(len(log), 320)
         # back to the menu, which shows the same PRAM again
         lisa.type_key("space")
         text = lisa.screen()
@@ -338,6 +346,8 @@ class TestProgram(unittest.TestCase):
         self.assertIn("FAILED\n       64 byte(s) wrong, the first at offset $00: read $0F, expected $FF", text)
         self.assertIn("Result: FAILED.", text)
         self.assertNotIn("could not be restored", text)  # the old contents fit in 4 bits
+        self.assertIn("RAM chip U2B, bits 4-7: bad data bit(s) 4 5 6 7\n", text)
+        self.assertNotIn("bits 0-3", text)
 
     def test_pram_test_detects_a_stuck_bit_and_bad_restore(self) -> None:
         pram = valid_pram(b"\xff" * 20)
@@ -348,11 +358,207 @@ class TestProgram(unittest.TestCase):
         self.assertIn("FAILED\n       1 byte(s) wrong, the first at offset $15: read $FE, expected $FF", text)
         self.assertIn("WARNING: the PRAM could not be restored to its old contents!", text)
         self.assertIn("Result: FAILED.", text)
+        self.assertIn("RAM chip U1B, bits 0-3: bad data bit(s) 0\n", text)
+        self.assertNotIn("bits 4-7", text)
+
+    def test_pram_test_detects_address_faults(self) -> None:
+        """An address bit without effect (stuck 0 or 1), in one RAM chip or both."""
+        names = ("RAM chip U1B, bits 0-3: ", "RAM chip U2B, bits 4-7: ")
+        for bit in range(6):
+            for stuck_at in (0, 1):
+                for chips in ((0,), (1,), (0, 1)):
+                    with self.subTest(bit=bit, stuck_at=stuck_at, chips=chips):
+                        lisa = Lisa(valid_pram(bytes(range(50))))
+
+                        def cell(chip: int, index: int) -> int:
+                            if chip not in chips:
+                                return index
+                            return index | 1 << bit if stuck_at else index & ~(1 << bit)
+
+                        lisa.model.sram_chip_cell = cell
+                        lisa.type_key("1")
+                        text = lisa.screen()
+                        # the old test steps cannot see this fault
+                        self.assertRegex(text, r"\$00 to all PRAM bytes and reading back \.+ OK")
+                        self.assertRegex(text, r"\$FF to all PRAM bytes and reading back \.+ OK")
+                        self.assertIn("Result: FAILED.", text)
+                        for chip, name in enumerate(names):
+                            if chip in chips:
+                                self.assertIn(f"{name}no effect of address bit(s) {bit}\n", text)
+                            else:
+                                self.assertNotIn(name, text)
+                        self.assertEqual("Both RAM chips fail" in text, len(chips) == 2)
+
+    def test_pram_test_detects_shorted_lines(self) -> None:
+        """Two data lines, or two address lines, that are shorted together."""
+        for first, second in itertools.combinations(range(8), 2):
+            for level in (0, 1):
+                with self.subTest(data=(first, second), level=level):
+                    pair = 1 << first | 1 << second
+
+                    def short(index: int, value: int) -> int:
+                        if value & pair in (0, pair):
+                            return value
+                        return value | pair if level else value & ~pair
+
+                    lisa = Lisa(valid_pram())
+                    lisa.model.pram_cell_filter = short
+                    lisa.type_key("1")
+                    text = lisa.screen()
+                    self.assertIn("Result: FAILED.", text)
+                    self.assertRegex(text, rf"shorted lines or bad chip, wrong bit\(s\).* {first}\b")
+                    self.assertRegex(text, rf"shorted lines or bad chip, wrong bit\(s\).* {second}\b")
+        for first, second in itertools.combinations(range(6), 2):
+            with self.subTest(address=(first, second)):
+                pair = 1 << first | 1 << second
+                lisa = Lisa(valid_pram())
+                lisa.model.sram_chip_cell = (
+                    lambda chip, index: index if index & pair == pair else index & ~pair)
+                lisa.type_key("1")
+                text = lisa.screen()
+                self.assertIn("Result: FAILED.", text)
+                self.assertIn("RAM chip U1B, bits 0-3: ", text)
+                self.assertIn("RAM chip U2B, bits 4-7: ", text)
+
+    def test_pram_test_longest_report_fits_on_the_screen(self) -> None:
+        lisa = Lisa(valid_pram(b"\x5a" * 50))
+        lisa.model.pram_cell_filter = lambda index, value: value ^ 0xFF
+        lisa.type_key("1")
+        rows = lisa.screen_text()
+        self.assertEqual(sum("byte(s) wrong" in row for row in rows), 5)
+        self.assertIn("   RAM chip U1B, bits 0-3: bad data bit(s) 0 1 2 3", rows)
+        self.assertIn("   RAM chip U2B, bits 4-7: bad data bit(s) 4 5 6 7", rows)
+        self.assertTrue(any("could not be restored" in row for row in rows))
+        self.assertTrue(any("Both RAM chips fail" in row for row in rows))
+        self.assertIn(" PRAM Test", rows)
+        self.assertIn(" Press any key to return to the menu.", rows)
+        self.assertNotIn("#", "".join(rows[14:]))
+
+    def test_pram_test_longest_diagnosis_fits_on_one_line(self) -> None:
+        lisa = Lisa(valid_pram())
+        # uniform values are kept, mixed ones are inverted
+        lisa.model.pram_cell_filter = lambda index, value: value if value in (0, 0xFF) else value ^ 0xFF
+        lisa.type_key("1")
+        rows = lisa.screen_text()
+        self.assertIn("   RAM chip U1B, bits 0-3: shorted lines or bad chip, wrong bit(s) 0 1 2 3", rows)
+        self.assertIn("   RAM chip U2B, bits 4-7: shorted lines or bad chip, wrong bit(s) 4 5 6 7", rows)
+
+    def ram_test_lisa(self) -> tuple[Lisa, bytes]:
+        """A Lisa with junk in the static RAM, also where the PRAM is not."""
+        lisa = Lisa(valid_pram(bytes(range(0xA0, 0xA0 + 50))))
+        for offset in range(0x100, 0x400):
+            lisa.model.sram[offset] = offset * 7 & 0xFF
+        return lisa, bytes(lisa.model.sram)
+
+    def test_full_ram_test_passes_and_restores(self) -> None:
+        lisa, before = self.ram_test_lisa()
+        lisa.type_key("2")
+        text = lisa.screen()
+        self.assertIn(" Full 1 KB static RAM test (it includes the PRAM)\n "
+                      "------------------------------------------------\n", text)
+        for step in ("Telling the floppy controller to wait", r"Writing \$00 to all bytes and reading back",
+                     r"Writing \$FF to all bytes and reading back", "Writing varying values",
+                     "Writing the inverse of those values", "Restoring the saved bytes and reading back",
+                     "Restarting the floppy controller"):
+            self.assertRegex(text, rf"   {step} \.+ OK\n")
+        self.assertIn("Result: PASSED. The PRAM contents are unchanged.", text)
+        self.assertNotIn("RAM chip", text)
+        # the PRAM and the other bytes that the controller does not clear are as before
+        self.assertEqual(bytes(lisa.model.sram[0xC0:]), before[0xC0:])
+        self.assertEqual(lisa.model.fdc_restarts, 1)
+        self.assertEqual(lisa.model.fdc_state, "idle")
+        # back in the menu, the PRAM Test is again about the 64 PRAM bytes only
+        lisa.type_key("space")
+        self.assertIn("5. Shutdown", lisa.screen())
+        lisa.model.pram_write_log.clear()
+        lisa.type_key("1")
+        self.assertIn("Result: PASSED", lisa.screen())
+        self.assertEqual(len(lisa.model.pram_write_log), 320)
+
+    def test_full_ram_test_detects_address_faults(self) -> None:
+        names = ("RAM chip U1B, bits 0-3: ", "RAM chip U2B, bits 4-7: ")
+        for bit in range(10):
+            for stuck_at in (0, 1):
+                for chips in ((0,), (1,), (0, 1)):
+                    with self.subTest(bit=bit, stuck_at=stuck_at, chips=chips):
+                        lisa = Lisa(valid_pram())
+
+                        def cell(chip: int, offset: int) -> int:
+                            # only while the controller waits: it needs good RAM to run
+                            if chip not in chips or lisa.model.fdc_state != "wait":
+                                return offset
+                            return offset | 1 << bit if stuck_at else offset & ~(1 << bit)
+
+                        lisa.model.sram_chip_cell = cell
+                        lisa.model.sram[0] = 0
+                        lisa.type_key("2")
+                        text = lisa.screen()
+                        self.assertIn("Result: FAILED.", text)
+                        for chip, name in enumerate(names):
+                            if chip in chips:
+                                self.assertIn(f"{name}no effect of address bit(s) {bit}\n", text)
+                            else:
+                                self.assertNotIn(name, text)
+
+    def test_full_ram_test_detects_a_bad_cell_outside_the_pram(self) -> None:
+        for offset in (0x001, 0x0BF, 0x100, 0x3FF):
+            with self.subTest(offset=offset):
+                lisa, _ = self.ram_test_lisa()
+                lisa.model.sram_cell_filter = lambda index, value: value & 0xDF if index == offset else value
+                lisa.type_key("1")
+                self.assertIn("Result: PASSED", lisa.screen())
+                lisa.type_key("space")
+                lisa.type_key("2")
+                text = lisa.screen()
+                self.assertIn(f"1 byte(s) wrong, the first at offset ${offset:04X}: read $DF, expected $FF", text)
+                self.assertIn("RAM chip U2B, bits 4-7: bad data bit(s) 5\n", text)
+                self.assertNotIn("U1B", text)
+
+    def test_full_ram_test_without_an_answer_tests_nothing(self) -> None:
+        lisa, before = self.ram_test_lisa()
+        lisa.model.fdc_takes_commands = False
+        lisa.type_key("2")
+        text = lisa.screen()
+        self.assertIn("NO ANSWER\n   The floppy controller did not take the command: nothing was tested.", text)
+        self.assertNotIn("Result", text)
+        self.assertEqual(lisa.model.sram[0], 0)
+        self.assertEqual(lisa.model.pram_write_log, [])
+        self.assertEqual(bytes(lisa.model.sram[0xC0:]), before[0xC0:])
+
+    def test_full_ram_test_when_the_controller_does_not_restart(self) -> None:
+        """Also with the side effects of LisaEm's floppy controller."""
+        lisa, before = self.ram_test_lisa()
+        lisa.model.fdc_wakes_up = False
+        lisa.model.like_lisaem = True
+        lisa.type_key("2")
+        text = lisa.screen()
+        self.assertRegex(text, r"Restarting the floppy controller \.+ NO ANSWER\n   Result: PASSED")
+        self.assertIn("Result: PASSED. The PRAM contents are unchanged.", text)
+        self.assertEqual(lisa.model.sram[0x18], 0xA8)
+        self.assertEqual(bytes(lisa.model.sram[0xC0:]), before[0xC0:])
+
+    def test_full_ram_test_longest_report_fits_on_the_screen(self) -> None:
+        lisa = Lisa(valid_pram())
+        # the cells work until the controller waits, then nothing is stored right
+        lisa.model.sram_cell_filter = (
+            lambda index, value: value if index in (0, 0x18) or lisa.model.fdc_state != "wait" else value ^ 0xFF)
+        lisa.model.fdc_wakes_up = False
+        lisa.type_key("2")
+        rows = lisa.screen_text()
+        self.assertEqual(sum("byte(s) wrong" in row for row in rows), 5)
+        self.assertIn(" Full 1 KB static RAM test (it includes the PRAM)", rows)
+        self.assertTrue(any("could not be restored" in row for row in rows))
+        self.assertTrue(any("Both RAM chips fail" in row for row in rows))
+        self.assertIn(" Press any key to return to the menu.", rows)
+        self.assertNotIn("#", "".join(rows))
 
     def test_left_margin_on_every_screen(self) -> None:
         lisa = Lisa(valid_pram())
         screens = [lisa.screen_text()]
         lisa.type_key("1")
+        screens.append(lisa.screen_text())
+        lisa.type_key("space")
+        lisa.type_key("3")
         screens.append(lisa.screen_text())
         lisa.type_key("space")
         lisa.type_key("2")
@@ -362,25 +568,25 @@ class TestProgram(unittest.TestCase):
             for row in rows:
                 self.assertTrue(row == "" or row.startswith(" "), repr(row))
 
-    def test_choice_2_checksum_already_ok(self) -> None:
+    def test_choice_3_checksum_already_ok(self) -> None:
         pram = valid_pram(b"\x12\x34")
         lisa = Lisa(pram)
-        self.assertIn(" 2. Fix checksum (not necessary, checksum is OK)\n 3. LOS 3.x utils", lisa.screen())
-        lisa.type_key("2")
+        self.assertIn(" 3. Fix checksum (not necessary, checksum is OK)\n 4. LOS 3.x utils", lisa.screen())
+        lisa.type_key("3")
         text = lisa.screen()
         self.assertIn(f"The checksum word ${pram[62]:02X}{pram[63]:02X} is already right: nothing to do.", text)
         self.assertEqual(lisa.model.pram_write_log, [])
         self.assertFalse(lisa.cpu.powered_off)
 
-    def test_choice_2_fixes_the_checksum(self) -> None:
+    def test_choice_3_checksum_fixes_the_checksum(self) -> None:
         good = valid_pram(bytes(range(0x30, 0x60)))
         bad = bytearray(good)
         bad[62:64] = b"\x12\x34"
         lisa = Lisa(bad)
         text = lisa.screen()
         self.assertIn("Checksum test: BAD", text)
-        self.assertIn(" 2. Fix checksum\n 3. LOS 3.x utils", text)
-        lisa.type_key("2")
+        self.assertIn(" 3. Fix checksum\n 4. LOS 3.x utils", text)
+        lisa.type_key("3")
         text = lisa.screen()
         self.assertIn(f"Old checksum word: $1234, new checksum word: ${good[62]:02X}{good[63]:02X}", text)
         self.assertIn("Written to PRAM bytes 62-63; the checksum test is now OK.", text)
@@ -391,14 +597,14 @@ class TestProgram(unittest.TestCase):
         lisa.type_key("space")  # back to the menu: now valid
         text = lisa.screen()
         self.assertIn("Checksum test: OK\n Version 4 means", text)
-        self.assertIn("2. Fix checksum (not necessary, checksum is OK)", text)
+        self.assertIn("3. Fix checksum (not necessary, checksum is OK)", text)
 
-    def test_choice_2_notes_a_wrong_version(self) -> None:
+    def test_choice_3_checksum_notes_a_wrong_version(self) -> None:
         pram = bytearray(64)
         pram[0:2] = b"\x00\x02"
         pram[5] = 0x77
         lisa = Lisa(pram)
-        lisa.type_key("2")
+        lisa.type_key("3")
         text = lisa.screen()
         self.assertIn("the checksum test is now OK.", text)
         self.assertIn("Note: the version is not 4, so LOS 3.x still treats the PRAM as invalid.", text)
@@ -408,13 +614,14 @@ class TestProgram(unittest.TestCase):
     def test_main_menu(self) -> None:
         for pram in (LOS31_PRAM, with_checksum(b"\x00\x02" + bytes(62))):
             text = Lisa(pram).screen()
-            self.assertIn(" 1. PRAM Test\n 2. Fix checksum (not necessary, checksum is OK)\n"
-                          " 3. LOS 3.x utils\n 4. Shutdown\n\n"
-                          " Type 1, 2, 3 or 4.\n", text)
+            self.assertIn(" 1. PRAM Test\n 2. Full 1 KB static RAM test (it includes the PRAM)\n"
+                          " 3. Fix checksum (not necessary, checksum is OK)\n"
+                          " 4. LOS 3.x utils\n 5. Shutdown\n\n"
+                          " Type 1, 2, 3, 4 or 5.\n", text)
 
     def test_los3_utils_menu(self) -> None:
         lisa = Lisa(LOS31_PRAM)
-        lisa.type_key("3")
+        lisa.type_key("4")
         rows = lisa.screen_text()
         self.assertEqual(rows[0:11], [
             "", " LOS 3.x utils", " -------------", "",
@@ -427,13 +634,13 @@ class TestProgram(unittest.TestCase):
         lisa.type_key("space")  # back to the LOS 3.x utils menu
         self.assertIn(" 4. Back to the main menu", lisa.screen())
         lisa.type_key("4")  # back to the main menu
-        self.assertIn(" 4. Shutdown", lisa.screen())
+        self.assertIn(" 5. Shutdown", lisa.screen())
         self.assertEqual(lisa.model.pram_write_log, [])
 
     def test_los3_utils_with_a_version_2_pram(self) -> None:
         pram = with_checksum(b"\x00\x02\x9b\x07\x26\xc1\x84\x24\x10\x00\x03" + bytes(53))
         lisa = Lisa(pram)
-        lisa.type_key("3")
+        lisa.type_key("4")
         self.assertIn(" The PRAM is invalid for LOS 3.x: the checksum is OK and the version is $0002.\n"
                       " (LOS 3.x needs a right checksum and version 4.) Use option 1 below to write\n"
                       " good default values for LOS 3.x.\n\n 1. Write good default values", lisa.screen())
@@ -450,14 +657,14 @@ class TestProgram(unittest.TestCase):
         bad = bytearray(LOS31_PRAM)
         bad[63] ^= 1
         lisa = Lisa(bad)
-        lisa.type_key("3")
+        lisa.type_key("4")
         self.assertIn("The PRAM is invalid for LOS 3.x: the checksum is BAD and the version is $0004.",
                       lisa.screen())
 
     def test_write_good_defaults(self) -> None:
         old = with_checksum(b"\x00\x02\x9b\x07\x26\xc1\x84\x24\x10\x00\x03" + bytes(53))
         lisa = Lisa(old)
-        lisa.type_key("3")
+        lisa.type_key("4")
         lisa.type_key("1")
         text = lisa.screen()
         self.assertIn("Device list:         #11 Profile", text)
@@ -489,15 +696,15 @@ class TestProgram(unittest.TestCase):
 
     def test_write_good_defaults_cancel(self) -> None:
         lisa = Lisa(bytes(64))
-        lisa.type_key("3")
+        lisa.type_key("4")
         lisa.type_key("1")
         lisa.type_key("n")
         self.assertIn("Cancelled. Nothing changed.", lisa.screen())
         self.assertEqual(lisa.model.pram_write_log, [])
 
-    def test_choice_3_decodes_los31_preferences(self) -> None:
+    def test_los3_decodes_los31_preferences(self) -> None:
         lisa = Lisa(LOS31_PRAM)
-        lisa.type_key("3")
+        lisa.type_key("4")
         lisa.type_key("2")
         rows = lisa.screen_text()
         self.assertEqual(rows[0], "")
@@ -529,7 +736,7 @@ class TestProgram(unittest.TestCase):
         lisa.type_key("space")
         self.assertIn("4. Back to the main menu", lisa.screen())
 
-    def test_choice_3_other_values(self) -> None:
+    def test_los3_decodes_other_values(self) -> None:
         pram = bytearray(LOS31_PRAM)
         pram[4] = 0x0F  # BootVol 0, NormCont 15
         pram[6] = 0x62  # mouse not connected, extended memory test, scaling on, double click 2
@@ -537,7 +744,7 @@ class TestProgram(unittest.TestCase):
         pram[9] = 0
         pram[10:60] = b"\xff" * 50
         lisa = Lisa(with_checksum(pram))
-        lisa.type_key("3")
+        lisa.type_key("4")
         lisa.type_key("2")
         text = lisa.screen()
         self.assertIn("Startup from:        0 = #12 internal disk (Lisa 2/10)", text)
@@ -548,9 +755,9 @@ class TestProgram(unittest.TestCase):
         self.assertIn("starts after 1500 ms", text)
         self.assertIn("Device list (0 entries):\n   (none)", text)
 
-    def test_choice_4_assigns_all_parallel_ports(self) -> None:
+    def test_los3_assign_assigns_all_parallel_ports(self) -> None:
         lisa = Lisa(LOS31_PRAM)
-        lisa.type_key("3")
+        lisa.type_key("4")
         lisa.type_key("3")
         text = lisa.screen()
         for change in ("add      #1#1: Profile", "add      #2: 2 Port Card", "add      #2#1: Profile",
@@ -578,12 +785,12 @@ class TestProgram(unittest.TestCase):
         self.assertEqual(new[10 + 12 + 21:60], b"\xff" * (50 - 33))
         written = {index for index, _ in lisa.model.pram_write_log}
         self.assertEqual(written, {2, 3} | set(range(9, 64)), "bytes 0-1 and 4-8 are never written")
-        # back to the menu, then choice 4 again: nothing to do
+        # back to the menu, then choice 3 again: nothing to do
         lisa.type_key("space")
         lisa.type_key("3")
         self.assertIn("Nothing to do: every parallel port already has the Profile driver.", lisa.screen())
 
-    def test_choice_4_matches_lisafilesystemtool(self) -> None:
+    def test_los3_assign_matches_lisafilesystemtool(self) -> None:
         tool_dir = Path.home() / "github" / "LisaFileSystemTool"
         if not (tool_dir / "LisaFileSystemTool.py").is_file():
             self.skipTest("LisaFileSystemTool not found")
@@ -593,7 +800,7 @@ class TestProgram(unittest.TestCase):
         finally:
             sys.path.remove(str(tool_dir))
         lisa = Lisa(LOS31_PRAM)
-        lisa.type_key("3")
+        lisa.type_key("4")
         lisa.type_key("3")
         lisa.type_key("y")
         entries = tool.decode_pram_device_entries(bytes(lisa.model.pram))
@@ -604,13 +811,13 @@ class TestProgram(unittest.TestCase):
                 expected.append(dict(required))
         self.assertEqual(entries, expected)
 
-    def test_choice_4_replaces_a_printer_and_skips_another_card(self) -> None:
+    def test_los3_assign_replaces_a_printer_and_skips_another_card(self) -> None:
         pram = bytearray(LOS31_PRAM)
         pram[9] = 2
         # #11 Parallel Cable (a printer), #2 Priam Card
         pram[10:60] = bytes([0xAE, 0xF8, 33, 0x1E, 0xF8, 37]) + b"\xff" * 44
         lisa = Lisa(with_checksum(pram))
-        lisa.type_key("3")
+        lisa.type_key("4")
         lisa.type_key("3")
         text = lisa.screen()
         self.assertIn("replace  #11: Parallel Cable -> Profile", text)
@@ -623,9 +830,9 @@ class TestProgram(unittest.TestCase):
             (3, 0, 0, DRIVER_2_PORT_CARD), (3, 1, 0, DRIVER_PROFILE), (3, 2, 0, DRIVER_PROFILE)])
         self.assertTrue(pram_checksum_is_valid(lisa.model.pram))
 
-    def test_choice_4_cancel_and_bad_checksum(self) -> None:
+    def test_los3_assign_cancel_and_bad_checksum(self) -> None:
         lisa = Lisa(LOS31_PRAM)
-        lisa.type_key("3")
+        lisa.type_key("4")
         lisa.type_key("3")
         lisa.type_key("n")
         self.assertIn("Cancelled. Nothing changed.", lisa.screen())
@@ -633,16 +840,16 @@ class TestProgram(unittest.TestCase):
         bad = bytearray(LOS31_PRAM)
         bad[63] ^= 1
         lisa = Lisa(bad)
+        lisa.type_key("4")
         lisa.type_key("3")
-        lisa.type_key("3")
-        self.assertIn("The PRAM checksum is wrong: fix it first (choice 2). Nothing changed.", lisa.screen())
+        self.assertIn("The PRAM checksum is wrong: fix it first (choice 3). Nothing changed.", lisa.screen())
         self.assertEqual(lisa.model.pram_write_log, [])
 
-    def test_choice_4_shuts_down(self) -> None:
+    def test_choice_5_shuts_down(self) -> None:
         pram = valid_pram(b"\x55\xaa")
         lisa = Lisa(pram)
-        self.assertIn("4. Shutdown", lisa.screen())
-        lisa.type_key("4")
+        self.assertIn("5. Shutdown", lisa.screen())
+        lisa.type_key("5")
         self.assertTrue(lisa.cpu.powered_off)
         self.assertEqual(lisa.model.cops_commands, [0x21])
         self.assertIn("Switching the Lisa off ...", lisa.screen())

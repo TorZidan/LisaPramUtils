@@ -8,7 +8,8 @@ UnimplementedInstruction, and so do word and long accesses at odd addresses
 (an address error on a real 68000).
 
 The Lisa side is a model: RAM from 0, the PRAM at the odd addresses
-$FCC181..$FCC1FF, and the keyboard VIA at $FCDD81 (IFR bit 1 = a COPS byte is
+$FCC181..$FCC1FF, the rest of the static RAM ($FCC001..$FCC7FF) with the floppy
+disk controller that uses it (see LisaModel), and the keyboard VIA at $FCDD81 (IFR bit 1 = a COPS byte is
 waiting, reading ORA takes it). COPS commands: the byte written to ORA (no
 handshake) is taken when DDRA is set to $FF; port B bit 6 (CRDY) toggles like
 in LisaEm (set on 3 of 4 reads). Command $21 switches the Lisa off. Reads and writes of other I/O addresses raise
@@ -22,6 +23,11 @@ from collections.abc import Callable
 
 PRAM_FIRST = 0xFCC181
 PRAM_SIZE = 64
+SRAM_FIRST = 0xFCC001
+SRAM_SIZE = 1024
+PRAM_OFFSET = 0xC0  # of the PRAM in the static RAM
+FDC_ROM_VERSION = 0xA8
+FDC_ROM_VERSION_OFFSET = 0x18
 KB_VIA = 0xFCDD81
 KB_IFR = KB_VIA + 0x1A
 KB_ORA = KB_VIA + 0x02
@@ -56,27 +62,118 @@ def sign_extend(value: int, size: int) -> int:
 
 
 class LisaModel:
-    """Memory and I/O of the emulated Lisa."""
+    """Memory and I/O of the emulated Lisa.
+
+    The floppy disk controller is modeled after the source of I/O ROM 88: "idle" (it
+    changes its ImAlive byte, and takes commands from offset 0), "wait" (after the
+    command $88: it only reads offset 0, until it holds $69 and then $96), and
+    "restarting" (it clears offsets 0-$BF, and later sets its ROM version). While it is
+    not waiting, a write outside the PRAM and offset 0 raises BusError: on a real Lisa
+    it could crash the controller.
+    """
 
     def __init__(self, ram_size: int = 0x100000) -> None:
         self.ram = bytearray(ram_size)
-        self.pram = bytearray(PRAM_SIZE)
+        self.sram = bytearray(SRAM_SIZE)
+        self.sram[FDC_ROM_VERSION_OFFSET] = FDC_ROM_VERSION
+        self.pram = memoryview(self.sram)[PRAM_OFFSET:PRAM_OFFSET + PRAM_SIZE]
+        self.fdc_state = "idle"
+        self.fdc_delay = 0  # reads until the controller reacts
+        self.fdc_last_byte0 = 0
+        self.fdc_restarts = 0
+        self.fdc_takes_commands = True
+        self.fdc_wakes_up = True
+        # LisaEm: an access to offset 0 that finds or writes a non-zero value changes
+        # offsets $30-$37 and $40 while the controller waits, and it does not restart
+        self.like_lisaem = False
         self.cops_queue: deque[int] = deque()
         self.empty_polls = 0
         self.pram_write_log: list[tuple[int, int]] = []
         # Optional fault model: maps a written byte to the byte the cell keeps.
         self.pram_cell_filter: Callable[[int, int], int] | None = None
+        # Optional fault model: the static RAM is in two 4-bit RAM chips (0: bits 0-3,
+        # 1: bits 4-7); maps (chip, offset in the static RAM) to the selected cell.
+        self.sram_chip_cell: Callable[[int, int], int] | None = None
+        # Like pram_cell_filter, with offsets in the whole static RAM
+        self.sram_cell_filter: Callable[[int, int], int] | None = None
         self.port_a = 0
         self.ddra = 0
         self.crdy_reads = 0
         self.cops_commands: list[int] = []
 
+    def _cell_read(self, offset: int) -> int:
+        if self.sram_chip_cell:
+            return (self.sram[self.sram_chip_cell(0, offset)] & 0x0F
+                    | self.sram[self.sram_chip_cell(1, offset)] & 0xF0)
+        return self.sram[offset]
+
+    def _cell_write(self, offset: int, value: int) -> None:
+        if self.sram_cell_filter:
+            value = self.sram_cell_filter(offset, value) & 0xFF
+        if self.pram_cell_filter and PRAM_OFFSET <= offset < PRAM_OFFSET + PRAM_SIZE:
+            value = self.pram_cell_filter(offset - PRAM_OFFSET, value) & 0xFF
+        if self.sram_chip_cell:
+            low, high = self.sram_chip_cell(0, offset), self.sram_chip_cell(1, offset)
+            self.sram[low] = self.sram[low] & 0xF0 | value & 0x0F
+            self.sram[high] = self.sram[high] & 0x0F | value & 0xF0
+        else:
+            self.sram[offset] = value
+
+    def _lisaem_side_effect(self) -> None:
+        if self.like_lisaem and self.fdc_state == "wait" and self.sram[0]:
+            self.sram[0x30:0x38] = self.sram[0:8]
+            self.sram[0x40] = (self.sram[0x40] - 1) & 0xFF
+
+    def _fdc_step(self) -> None:
+        """Let the floppy disk controller do something (called at each access)."""
+        if self.fdc_state == "idle":
+            self.sram[0x28] = (self.sram[0x28] + 1) & 0xFF  # ImAlive
+            if self._cell_read(0) & 0x80 and self.fdc_takes_commands:
+                self.fdc_delay += 1
+                if self.fdc_delay > 5:
+                    self.fdc_delay = 0
+                    if self._cell_read(0) == 0x88:
+                        self.fdc_state = "wait"
+                    self._cell_write(0, 0)
+                    self.fdc_last_byte0 = 0
+        elif self.fdc_state == "wait":
+            byte0 = self._cell_read(0)
+            if self.fdc_last_byte0 == 0x69 and byte0 == 0x96 and self.fdc_wakes_up:
+                self.fdc_state = "restarting"
+                self.sram[0:0xC0] = bytes(0xC0)
+            self.fdc_last_byte0 = byte0
+        elif self.fdc_state == "restarting":
+            self.fdc_delay += 1
+            if self.fdc_delay > 100:
+                self.fdc_delay = 0
+                self._cell_write(FDC_ROM_VERSION_OFFSET, FDC_ROM_VERSION)
+                self.fdc_state = "idle"
+                self.fdc_restarts += 1
+
+    def _read_sram(self, offset: int) -> int:
+        self._fdc_step()
+        value = self._cell_read(offset)
+        if offset == 0:
+            self._lisaem_side_effect()
+        return value
+
+    def _write_sram(self, offset: int, value: int) -> None:
+        in_pram = PRAM_OFFSET <= offset < PRAM_OFFSET + PRAM_SIZE
+        if in_pram:
+            self.pram_write_log.append((offset - PRAM_OFFSET, value))
+        elif offset and self.fdc_state != "wait":
+            raise BusError(f"write to offset ${offset:03X} of the static RAM while the floppy controller runs")
+        self._cell_write(offset, value)
+        if offset == 0:
+            self._lisaem_side_effect()
+        self._fdc_step()
+
     def read8(self, address: int) -> int:
         address &= 0xFFFFFF
         if address < len(self.ram):
             return self.ram[address]
-        if PRAM_FIRST <= address < PRAM_FIRST + 2 * PRAM_SIZE and (address - PRAM_FIRST) % 2 == 0:
-            return self.pram[(address - PRAM_FIRST) // 2]
+        if SRAM_FIRST <= address < SRAM_FIRST + 2 * SRAM_SIZE and address & 1:
+            return self._read_sram((address - SRAM_FIRST) // 2)
         if address == KB_IFR:
             if self.cops_queue:
                 self.empty_polls = 0
@@ -103,12 +200,8 @@ class LisaModel:
         if address < len(self.ram):
             self.ram[address] = value
             return
-        if PRAM_FIRST <= address < PRAM_FIRST + 2 * PRAM_SIZE and (address - PRAM_FIRST) % 2 == 0:
-            index = (address - PRAM_FIRST) // 2
-            self.pram_write_log.append((index, value))
-            if self.pram_cell_filter:
-                value = self.pram_cell_filter(index, value) & 0xFF
-            self.pram[index] = value
+        if SRAM_FIRST <= address < SRAM_FIRST + 2 * SRAM_SIZE and address & 1:
+            self._write_sram((address - SRAM_FIRST) // 2, value)
             return
         if address == KB_ORA_NO_HANDSHAKE:
             self.port_a = value
@@ -298,7 +391,7 @@ class CPU:
             raise type(error)(f"at PC=${start_pc:06X}: {error}") from None
         self.steps += 1
 
-    def run_until_key_wait(self, max_steps: int = 5_000_000) -> None:
+    def run_until_key_wait(self, max_steps: int = 12_000_000) -> None:
         """Run until the program waits for a key (with no COPS byte queued), or
         switches the Lisa off (then self.powered_off is True)."""
         if self.powered_off:
