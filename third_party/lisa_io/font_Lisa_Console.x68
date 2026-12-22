@@ -20,19 +20,22 @@
 * ----------------
 *
 * This section records the development of this file as part of the `lisa_io`
-* library at <http://github.com/stepleton/lisa_io>.
+* library at <http://codeberg.org/stepleton/lisa_io>.
 *
 *    - 7 March 2020: Initial release.
-*      (Tom Stepleton, stepleton@gmail.com, London)
+*      (T. Stepleton, tss.0020@mg-1.uk, London)
 *
 *    - 30 March 2020: Cosmetic changes to documentation.
-*      (Tom Stepleton)
+*      (T. Stepleton)
 *
 *    - 15 November 2020: Add international Lisa keyboard symbols
-*      (Tom Stepleton)
+*      (T. Stepleton)
 *
 *    - 13 February 2021: New glyph for $9E (Private Message)
-*      (Tom Stepleton)
+*      (T. Stepleton)
+*
+*    - 22 February 2026: Add a macro for generating relocatable code
+*      (T. Stepleton)
 
 
 * Section 1: Font metrics and convenience macro
@@ -57,11 +60,16 @@ kFontLisaConsoleScreenCols EQU 90  ; Number of text columns for this font
 kFontLisaConsoleScreenRows EQU 36  ; Number of text rows for this font
 
 
-* This macro is a convenience invocation of the `mFont8` macro for the bitmap
-* font defined in this file.
+* These macros are convenience invocations of the `mFont8` macro for the bitmap
+* font defined in this file. The first generates code that uses absolute
+* addressing; the second generates position-independent code. You should use
+* only one of the macros as both attempt to use the "LisaConsole" font name.
 
 defineLisaConsole MACRO
               mFont8 LisaConsole,1,9
+            ENDM
+defineLisaConsolePIC MACRO
+              mFont8 LisaConsole,1,9,1
             ENDM
 
 

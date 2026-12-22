@@ -8,7 +8,7 @@ written out as a file.
 
 ## `bootloader_hd/`: the ProFile bootloader
 
-From [stepleton/bootloader_hd](https://github.com/stepleton/bootloader_hd), commit
+From [stepleton/bootloader_hd](https://codeberg.org/stepleton/bootloader_hd) on Codeberg, commit
 `456755a30ae7a1f1ee508d1108ef5c7ced99aed4` (21 January 2024; the bootloader is the
 release of 30 March 2020).
 
@@ -22,8 +22,9 @@ from any parallel port and loads the program from block 2 onwards to `$800`.
 
 ## `bootloader/`: the 400K Sony floppy bootloader
 
-From [stepleton/bootloader](https://github.com/stepleton/bootloader), commit
-`b60eb41345febe10f63ea2f81d7d457013c54ab4` (2 January 2026).
+From [stepleton/bootloader](https://codeberg.org/stepleton/bootloader) on Codeberg, commit
+`a070bbba867bf9a8913a8392eb7583107bbaeb61` (2 January 2026; the same change as commit
+`b60eb41` on GitHub, where the file was first taken from, and the same file).
 
 | File | Where it comes from |
 |------|---------------------|
@@ -35,8 +36,10 @@ program from sector 1 onwards to `$800`.
 
 ## `lisa_io/`: the screen font
 
-From [stepleton/lisa_io](https://github.com/stepleton/lisa_io), commit
-`3503901db1636cf6d00ef1f847a4ed26ff9c5386` (13 February 2021).
+From [stepleton/lisa_io](https://codeberg.org/stepleton/lisa_io) on Codeberg, commit
+`b60066680952d2af2e7fc2cd375365754701ce78` (22 December 2026). Compared with the
+copy taken before (GitHub, commit `3503901`, 13 February 2021), only comments and a
+new macro changed in this file; the glyphs, and so `src/FONT.TEXT`, are the same.
 
 | File | Where it comes from |
 |------|---------------------|
@@ -45,7 +48,7 @@ From [stepleton/lisa_io](https://github.com/stepleton/lisa_io), commit
 
 `tools/make_font.py` turns the glyphs `$20`..`$7E` into `src/FONT.TEXT` (Lisa Workshop
 `.BYTE` lines). The key map in `src/PRAMUTIL.TEXT` (`KEYMAP`) also comes from this
-project (the US key map in `lisa_console_kbmouse.x68`), copied there as `.BYTE` lines.
+project (the US key map in `lisa_console_kbmouse.x68`, unchanged in that commit), copied there as `.BYTE` lines.
 
 ## Checksums
 
@@ -54,5 +57,5 @@ SHA-256 of the files as taken:
 ```
 30a14a2133a4cbf76ab255af156f05a5d1a182b0576b19eb2d8cb252d8eef095  bootloader_hd/bootloader_hd.bin
 cd79329d867f27e29575d5865ed623af740ee102d1a4f241a79c83914416464d  bootloader/Bootloader_sony_400k.bin
-21ffce569ecc34cfc8f4b37641c8e9743cca2cb53d81db0fbb6a68c5d3e8ea8e  lisa_io/font_Lisa_Console.x68
+b606c82b98f07d4aaea6e0c78181d9782416f3d15698bbb7f8b1304c9e0fbcb9  lisa_io/font_Lisa_Console.x68
 ```

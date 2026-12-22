@@ -216,7 +216,7 @@ The image is not an LOS volume; it holds just a bootloader and the program:
 
 | Blocks | Contents |
 |--------|----------|
-| 0-1 | Tom Stepleton's [`bootloader_hd`](https://github.com/stepleton/bootloader_hd) (public domain), unchanged |
+| 0-1 | Tom Stepleton's [`bootloader_hd`](https://codeberg.org/stepleton/bootloader_hd) (public domain), unchanged |
 | 2-27 (for the current program size) | the program, 512 bytes per block; each block tag holds a checksum and the text `PRAM UTILITIES`, which the boot ROM shows while the block loads; the last block's tag marks the end |
 | the rest | zeros |
 
@@ -229,7 +229,7 @@ needs a whole LOS file system. `bootloader_hd` is the ProFile sibling of the flo
 bootloader `stepleton/bootloader`, and the one the Cameo/Aphid Selector uses.
 
 The floppy image (`--format dc42`) uses that floppy bootloader instead
-([`stepleton/bootloader`](https://github.com/stepleton/bootloader), its 400K Sony
+([`stepleton/bootloader`](https://codeberg.org/stepleton/bootloader), its 400K Sony
 build, public domain, unchanged). It is a 400K Sony disk in Disk Copy 4.2 format: 800
 sectors of 512 data bytes and **12 tag bytes**, in sector order, disk type `$00` (400K
 GCR), format `$02` (single-sided):
@@ -262,7 +262,7 @@ procedure with only PC-relative references, so it runs at any address.
 * **Checksum test**: for the 32 big-endian words, `acc := rol16(acc + word)`; the checksum
   is right if `acc` ends up 0 (LOS `VERIFY_CKSUM`, boot ROM at `$FE00BC`).
 * **Screen**: 90 x 36 characters of the 8 x 9 "Lisa Console" font of Tom Stepleton's
-  [`lisa_io`](https://github.com/stepleton/lisa_io) (public domain), drawn into the video
+  [`lisa_io`](https://codeberg.org/stepleton/lisa_io) (public domain), drawn into the video
   memory, which is the last 32 KB of RAM (end of RAM from the boot ROM's `$2A8`).
 * **Screen layout**: the top text row stays empty, and so does the first column of every
   row: the text starts at row 1, column 1.
@@ -343,9 +343,9 @@ in LisaEm (see the note on *Boot ROM speedup hacks* in [How to use it](#how-to-u
 | `tools/screenshot.py` | makes the program screenshots in `docs/` with the test emulator |
 | `tests/test_pramutil.py` | the tests |
 | `tests/m68k_mini.py` | the small 68000 interpreter used by the tests |
-| `third_party/bootloader/` | `Bootloader_sony_400k.bin`: the 400K Sony floppy bootloader of stepleton/bootloader (commit `b60eb41`; identical to the copy built into its `dc42_build_bootable_disk.py`), and its UNLICENSE |
-| `third_party/bootloader_hd/` | `bootloader_hd.bin`: the bootloader binary built into `build_bootable_disk_image.py` of stepleton/bootloader_hd (commit `456755a`, the 30 March 2020 release), and its LICENSE (Unlicense) |
-| `third_party/lisa_io/` | `font_Lisa_Console.x68` from stepleton/lisa_io (commit `3503901`), and its LICENSE (Unlicense) |
+| `third_party/bootloader/` | `Bootloader_sony_400k.bin`: the 400K Sony floppy bootloader of stepleton/bootloader on Codeberg (commit `a070bbb`; identical to the copy built into its `dc42_build_bootable_disk.py`), and its UNLICENSE |
+| `third_party/bootloader_hd/` | `bootloader_hd.bin`: the bootloader binary built into `build_bootable_disk_image.py` of stepleton/bootloader_hd on Codeberg (commit `456755a`, the 30 March 2020 release), and its LICENSE (Unlicense) |
+| `third_party/lisa_io/` | `font_Lisa_Console.x68` from stepleton/lisa_io on Codeberg (commit `b600666`), and its LICENSE (Unlicense) |
 
 ## Related: PRAM.md and the `change-boot-id` command of LisaFileSystemTool
 
