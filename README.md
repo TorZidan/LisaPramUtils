@@ -279,10 +279,11 @@ Still, if you want to get your hands dirty, here is how the sausage is made.
 Needs Python 3.9+ and the
 [LisaPascalCrossCompiler](https://github.com/TorZidan/LisaPascalCrossCompiler) checkout
 (standard library only, nothing to install). By default the assembler is expected at
-`~/github/LisaPascalCrossCompiler/assembler/assembler.py`; set `LISA_ASSEMBLER` or pass
+`../LisaPascalCrossCompiler/assembler/assembler.py` (next to this repo's folder); set `LISA_ASSEMBLER` or pass
 `--assembler` otherwise.
 
 ```sh
+export LISA_ASSEMBLER=../LisaPascalCrossCompiler/assembler/assembler.py   # path to assembler.py
 ./build.py                    # -> build/PramUtils-ProFile-5MB.image (5 MB ProFile, raw .image)
 ./build.py --format dc42      # -> build/PramUtils-Floppy-400k.dc42 (400K Sony floppy, Disk Copy 4.2)
 ./build.py -k 19456           # -> build/PramUtils-ProFile-10MB.image (10 MB ProFile)

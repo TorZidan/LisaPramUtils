@@ -47,7 +47,7 @@ SRC_DIR = PROJECT_DIR / "src"
 BUILD_DIR = PROJECT_DIR / "build"
 BOOTLOADER_FILE = PROJECT_DIR / "third_party" / "bootloader_hd" / "bootloader_hd.bin"
 FLOPPY_BOOTLOADER_FILE = PROJECT_DIR / "third_party" / "bootloader" / "Bootloader_sony_400k.bin"
-DEFAULT_ASSEMBLER = Path.home() / "github" / "LisaPascalCrossCompiler" / "assembler" / "assembler.py"
+DEFAULT_ASSEMBLER = PROJECT_DIR.parent / "LisaPascalCrossCompiler" / "assembler" / "assembler.py"
 
 PROGRAM_NAME = "PRAMUTIL"
 BLOCK_DATA_SIZE = 512
